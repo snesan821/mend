@@ -1,0 +1,11 @@
+# Data and software credits
+
+The original Mend code and operating instructions are available under [MIT](LICENSE). This package contains no scans, surfaces, weights, third-party source or test crops. A source address, header check or example command grants no data rights. Review each scan's terms before retrieving or sharing anything. Observe restrictions on commercial use, reserved regions, scholarly publication and derived material.
+
+**Vesuvius Challenge – CT Scans of Herculaneum Papyri**. Credit Giorgio Angelotti, Stephen Parsons, Sean Johnson, Elian Rafael Dal Prà, Johannes Rudolph, Paul Tafforeau, Alessandro Mirone, Paul Henderson, Hendrik Schilling, Forrest McDonald, David Josey, Youssef Nader, C. Seth Parker and W. Brent Seales. Vesuvius Challenge. [Dataset and requested citation](https://scrollprize.org/data), page checked December 15, 2026. [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) on the scans used here.
+
+The optional example uses the Vesuvius Challenge contributors’ PHerc. 800 segment 20251028213516, aligned to 20250521135224. The example copies the source, removes a 4 × 4 square on a second grid, then uses a crop of the scan to estimate missing points. The coordinates of the original surface are an approximate reference. The input is available in the [catalog](https://scrollprize.org/data_browser/PHerc0800), checked December 16, 2026. Keep data attribution and changes with any permitted derivatives.
+
+The real-gap example uses the Vesuvius Challenge contributors’ [PHerc. 9B](https://scrollprize.org/data_browser/PHerc0009B) segment 20250919064353, aligned to 20250521125136. The source is unchanged. The new local surface carries proposed vertices. Its optional review image shows two scan sections, contrast adjusted, with a mesh overlay. These derivatives retain the data terms. [Scan and segment catalog](https://scrollprize.org/data_browser/PHerc0009B) checked December 16, 2026.
+
+The evaluation used ATLAS-15k traces by Samir Lerognon, Villa by Vesuvius Challenge contributors, and comparison methods from Chase Hendrick and Mihajlo Nestorović. No upstream implementation or weights are distributed here. The CT and traces keep their original terms. Neither endorsement nor affiliation is implied. Software development and testing used AI assistance.
