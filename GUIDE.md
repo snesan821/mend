@@ -66,7 +66,23 @@ python -m mend natural/segment natural/comparison --at 38 73 --scan PHerc0009B -
 
 The rightmost column now shows a biharmonic fill computed from visible XYZ alone. The cuts, grayscale limits and pixels are identical in all columns. `comparison.json` records the Euclidean separation between the two predictions at missing nodes, in scan voxels. On this example the average was 1.15 and the maximum 4.07. Neither value is an error against a known trace. The second mesh is for comparison only. The saved tifxyz and review flags are unchanged. Each invocation has its own read budget. Adding the comparison to a single invocation takes no extra CT reads.
 
-For your own surface, add `--sections` to a repair with exactly one `--at ROW COL` and a gap listed as `local` in the plan. The option reuses the same CT read. It saves a static comparison only when the solver writes points. Keep the image with the data and respect the same terms. It contains scan samples.
+### Follow the fibers through the hole
+
+Use all three switches in one command to see the raw sections and two flattened surfaces from one read.
+
+```bash
+python -m mend natural/segment natural/texture --at 38 73 --scan PHerc0009B --max-read-mib 120 --sections --compare --texture
+```
+
+Open `texture.svg` next to `review.svg`. Follow a fiber from the intact rim into the blue opening in the left panel. Compare where it continues on the two proposals. Then check the corresponding cuts and nearby raw planes. A fiber that looks continuous in texture can run along a different layer.
+
+* The left view hides every sample whose position or normal depends on a proposed vertex. Blue in either other view means the required CT was unavailable. No synthetic fill is added to these pixels.
+* All three panels use the same row and column coordinates. Each pixel averages trilinear samples one voxel on either side of the surface and at the surface. Display limits come from the 1st and 99.5th percentiles on the shared visible rim, rounded to byte values. A flat range falls back to the full byte scale. The views show scan intensity and cannot establish the presence of ink.
+* `texture.json` records the limits, support counts, sampling grid, spacing and nominal span. The image has at most 1,024 samples on its longer side. The scale uses median intact edge lengths and can vary locally. The XYZ proposal, flags and CT charge are unchanged. The command requires common visible CT to set contrast. If this fails, omit `--texture` to review the cuts alone.
+
+### Check the raw sections
+
+For your own surface, add `--sections` to a repair with exactly one `--at ROW COL` and a gap listed as `local` in the plan. The option reuses the same CT read. It saves static comparisons only when the solver writes points. Keep the images with the data and respect the same terms. They contain scan samples.
 
 * Each pair passes through the nearest integer section to the selected proposal. XY comes first. The second plane is XZ or YZ, chosen to cut across the local mesh. The arrows show how the native axes run across the page. Each cut uses a window of up to 448 × 448 voxels with a shared grayscale range across both cuts. The figure prints the window limits. Use the original CT to inspect intensities outside that range.
 * Lines intersect the triangles formed by the top-left to bottom-right diagonal of each grid cell. Cyan marks observed triangles. Yellow marks a triangle with at least one new vertex. Red takes priority when a triangle touches a vertex in `suspect.tif`. A cut tangent to a triangle can give no visible line. The overlay does not imply subvoxel accuracy.
@@ -113,6 +129,55 @@ Mend proposed 16 vertices. 1 component skipped. CT 56623104 bytes. Review demo/f
 ```
 
 Compare the 16 white pixels in `demo/filled/repair.tif` with the corresponding original XYZ. Their mean Euclidean displacement from the withheld coordinates was 0.375 voxels. The largest was 0.942. These distances use all three axes, unlike the normal errors in the README. This controlled demonstration has a known answer. A natural hole does not. A proposal with no warnings can still be on a different layer.
+
+## Reproduce the geometry comparison
+
+This optional benchmark measures masked reconstruction on **previously scored** traces. It leaves the input files unchanged. It can also make local annotated figures that include the source CT. Read [data conditions and attribution](NOTICE.md) first. Keep the inputs, figures and CSV out of a software release.
+
+### One tracing and three widths
+
+Run these plans without any downloads. They list file names, sizes, numbers of masks and whole CT chunks charged in MiB. The default run just prints the full plan.
+
+```bash
+python -m examples.reproduce
+python -m examples.reproduce --study width --part 9
+```
+
+1. Open the [November 2026 award list](https://scrollprize.org/winners) and follow **ATLAS-15k** by Samir Lerognon to the dataset. Use the `data` directory at revision `fabd0c5496d5584a5f4c5783ee60d471198e182f` (December 7, 2026, checked December 20). Put the actual `train-00009-of-00018.parquet` file in a directory named `atlas`. It takes 470,727,939 bytes. The program checks size and SHA-256 before reading the table. A pointer or a rewritten Parquet file will fail.
+2. Install the optional Parquet reader in the environment from Quick start. The tested release [PyArrow 26.0.1](https://arrow.apache.org/blog/2026/11/03/26.0.1-release/) dates to November 3, 2026, checked December 20. Mend itself does not require this package.
+3. Allow anonymous CT reads with `--fetch` after checking the terms. The first command below installs the reader. The second uses one shared CT box for three sizes on PHerc. 813 and charges 64 MiB. Keep `boxes` to repeat from disk. The final command makes the same measurements with no CT requests.
+
+```bash
+python -m pip install pyarrow==26.0.1
+python -m examples.reproduce --study width --part 9 --atlas atlas --fetch --cache boxes --figures views --csv part9.csv
+python -m examples.reproduce --study width --part 9 --atlas atlas --cache boxes --csv repeat.csv
+```
+
+Open `views/PHerc0813-w080.svg`. At width 80, Mend had 112 points beyond four voxels and biharmonic had 1,637 out of 6,400. The raw section here crosses the original center at z = 5,483. Mend would write this proposal. Inspect the dark discontinuity at lower right in the flattened comparison. For a loss, repeat with part 11, the matching Parquet file, a fresh output directory and a different CSV. Open `PHerc0826-w020.svg`. Here Mend flags the proposal for review. It has 40 large errors in 400 points and interpolation has zero. No extra scans are needed for the pictures.
+
+The upper panels average the scan at three depths along the respective surface normals. The lower panels use the same contrast and XY cut for all three surfaces. The first is unmarked. White dashes trace the reference on the others. Intersections use a diagonal from the upper left to the lower right of each grid cell. A single cut cannot reveal the whole error pattern. The withheld grid is used for scoring and drawing only. Even good agreement cannot establish that the original tracing followed the right layer.
+
+### Full replay
+
+Use the 16 Parquet files listed in the plan, 7,647,032,311 bytes in total. These two commands share their verified CT cache. Use new paths for the figures and CSVs. For a smaller run, add `--part` with one of the numbers printed in that study's plan. Omitting `--cache` with `--fetch` skips saving CT.
+
+```bash
+python -m examples.reproduce --atlas atlas --fetch --cache boxes --max-read-mib 2870 --csv both.csv
+python -m examples.reproduce --study width --atlas atlas --cache boxes --max-read-mib 784 --figures all-widths
+```
+
+The full run visits 130 sites. The primary masks charge 2,086 MiB and the nested widths charge 784 MiB. Stored CT boxes take about 626 MB in total. These charges count full 128³-voxel chunks even on cache hits. They exclude metadata, network retries and the separate Parquet files. The default ceiling is 256 MiB. A repeated run with only `--cache` stops on any missing or changed box. If interrupted, keep the verified cache and use new output names. Treat any partial set of figures as incomplete.
+
+| Masks | Points | Mend over 4 | Biharmonic over 4 | Mend mean | Biharmonic mean |
+|---|---:|---:|---:|---:|---:|
+| 120 primary | 54,782 | 39 | 499 | 0.406473 | 0.620038 |
+| 10 at 20 × 20 | 4,000 | 45 | 3 | 0.534098 | 0.747906 |
+| 10 at 40 × 40 | 16,000 | 256 | 1,475 | 0.889209 | 1.548556 |
+| 10 at 80 × 80 | 64,000 | 2,499 | 19,381 | 1.264047 | 3.373198 |
+
+Means in the table give each physical scroll equal weight. Each error is the absolute displacement along the centered normal of the withheld tracing in voxels. First average within the gap, then within a scroll, then across scrolls. The runner also prints the equal-gap means. On the primary panel these are 0.410559 and 0.653671. The primary sample has 14 physical groups across 17 catalog entries, counting A and B together. All three widths use the same ten sites. Do not treat individual vertices or nested squares as independent trials.
+
+Both methods produced estimates for every mask. The 127 writes, 22 reviews and one refusal describe what the Mend output policy would do. The benchmark measures every estimate, including the refused one. A score row includes the method, source locator, policy, hidden count, error counts, mean and coordinate digest. It never writes a repaired surface. This command compares only the two implementations bundled here. The other published methods in the README have separate code, inputs and licenses.
 
 ## Read the result
 

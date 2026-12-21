@@ -38,6 +38,8 @@ def main(argv=None):
                    help="Write review.svg for one --at gap in local mode, using the same CT read")
     p.add_argument("--compare",action="store_true",
                    help="Add biharmonic interpolation to --sections using the same visible points and CT cuts")
+    p.add_argument("--texture",action="store_true",
+                   help="Show flattened CT for both surfaces in texture.svg. Requires --sections --compare")
     p.add_argument("--prioritize-area", action="store_true",
                    help="With --scan, choose the largest total missing area that fits the read budget")
     p.add_argument("--include-flagged",action="store_true",help="Also write uncertain proposals for review")
@@ -47,6 +49,8 @@ def main(argv=None):
         p.error("--prioritize-area requires --scan without --sections")
     if args.compare and not args.sections:
         p.error("--compare requires --sections")
+    if args.texture and not args.compare:
+        p.error("--texture requires --sections --compare")
     if args.sections and (args.plan or len(args.at)!=1):
         p.error("--sections requires one --at location and --volume or --scan")
     if args.plan and args.output:
@@ -82,7 +86,7 @@ def main(argv=None):
             out, changed, report = method(src, data, locations=args.at,
                                           include_flagged=args.include_flagged,
                                           allow_masked=args.allow_masked_gaps, suspect=suspect)
-        figure=comparison=None
+        figure=comparison=flattened=None
         if args.sections and report["written"]:
             rc=tuple(s.start for s in gap.region)
             at=tuple(t-a for t,a in zip(args.at[0],rc))
@@ -91,6 +95,10 @@ def main(argv=None):
                                              out.xyz[gap.region],data.box[1])
             figure=sections.render(data.box,out.xyz[gap.region],changed[gap.region],
                                    suspect[gap.region],at,ct.description.get("pixel_um"),rc,ct.description,comparison)
+            if args.texture:
+                from . import texture
+                images, stats=texture.compare(data.box,out.xyz[gap.region],comparison[0],changed[gap.region])
+                flattened=texture.render(images,stats,ct.description.get("pixel_um"),ct.description,rc)
         surface.write(args.output,out,change=changed,report=report,suspect=suspect)
         if figure:
             (args.output/"review.svg").write_text(figure,encoding="utf-8")
@@ -99,6 +107,11 @@ def main(argv=None):
                 info=json.dumps(comparison[1],indent=2,sort_keys=True,allow_nan=False)
                 (args.output/"comparison.json").write_text(info+"\n",encoding="utf-8")
                 print(f"Saved {args.output}/comparison.json with the separation between proposals.")
+            if flattened:
+                (args.output/"texture.svg").write_text(flattened,encoding="utf-8")
+                record=json.dumps(stats,indent=2,sort_keys=True,allow_nan=False)
+                (args.output/"texture.json").write_text(record+"\n",encoding="utf-8")
+                print(f"Saved {args.output}/texture.svg and texture.json from the same CT read.")
     except (OSError, ValueError, RuntimeError, KeyError) as e:
         p.exit(2,f"{DISPLAY_NAME}: {e}\n")
     skipped=sum(bool(row["skip"]) for row in report["decisions"])
