@@ -1,136 +1,99 @@
-# Mend · CT-guided gap repair
+# Guide
 
-An enclosed gap in a traced papyrus sheet can cut across a strip of fibers in an unwrapped image. Mend proposes replacement XYZ coordinates from the surrounding trace and the original scan. It writes a new tifxyz grid you can inspect in a viewer. You can keep the original open beside it.
-
-Use this for an **isolated missing patch with a trusted surrounding surface**. A genuine tear, an intentionally deleted region or a rim on several windings can make any interpolation misleading. A smooth output can still follow the wrong sheet. Inspect every proposal.
-
-## Quick start
-
-Run from the directory containing `mend/` and `recto/`. A CPU is sufficient. The solver has no weights, model service or telemetry. The supplied package pins are the ones exercised in a local virtual environment on Linux. The original dependency release dates were checked December 15, 2026. The package adds [numcodecs](https://pypi.org/project/numcodecs/0.17.1/) for Blosc frames, released October 20 and checked December 16, 2026. Installation needs a source for Python packages. The two checks below work offline after installation.
+## Install and check
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-runtime.txt
-python -m unittest discover -v
+python -m unittest discover
 python -m examples.smoke offline
 ```
 
-The last command creates a small artificial CT stack, writes a damaged grid and makes a proposal in `offline/proposal`. Repeating the command requires a new directory. Check that `repair.tif` marks only the square gap. The smoke test checks file handling. See below for tests with real data.
+The last two commands work offline. The tests need about 2 GB of free memory. The smoke test makes a small artificial scan, fills a square hole in it and writes the result to `offline/proposal`.
 
-## Repair a gap in an existing surface
+## Fill a segment
 
-1. Choose a single tifxyz directory containing `meta.json`, `x.tif`, `y.tif`, `z.tif` and optionally `mask.tif`. Coordinates are float32, in level-zero **XYZ voxels**, in the frame of the named scan. Missing nodes must be exactly `(-1,-1,-1)`. The positive scale pair in the metadata should approximate the reciprocal grid spacing in voxels. A 20-voxel lattice normally uses `[0.05, 0.05]`.
-2. Preview all enclosed components. No CT is read. The file paths and indices here are examples. Replace them with the actual inputs. Indices are zero-based and box ends are exclusive.
+You need the segment as a tifxyz folder (`meta.json`, `x.tif`, `y.tif`, `z.tif`, optionally `mask.tif` and `growth_exclusions.tif`) and the scan it was traced on. Coordinates are full-resolution voxels of that scan. Missing points are `(-1, -1, -1)`.
 
 ```bash
 python -m mend segment.tifxyz --plan
-python -m mend segment.tifxyz --plan --at 12 19
+python -m mend segment.tifxyz filled.tifxyz --volume volume.zarr/0
 ```
 
-3. Pick a missing **row and column** from the grid. A bounding-box corner may be outside an irregular gap. Repeat `--at` for additional holes. Omit it to consider every component. The command always writes to a new directory outside the source. Point `--volume` at the level-zero **array** within a local Zarr hierarchy, or at a local uint8 ZYX NumPy file. Set `--origin-xyz` to the global coordinate of the crop’s first voxel if the file contains a crop.
+* `--volume` takes the full-resolution array inside a local Zarr, or a `.npy` file. For a crop, add `--origin-xyz X Y Z` with the position of its first voxel.
+* `--scan NAME` reads the needed blocks of a public scan over HTTPS. `python -m mend --catalog` lists the names. Make sure it is the scan the segment was traced on. Reading stops at 256 MiB unless you raise `--max-read-mib`.
+* `--at ROW COLUMN` fills only the hole that contains this grid point, together with the holes joined to it. Repeat it for more holes. The report then lists only these.
+* `--level N` with `--scan` works on pyramid level N. Use it for 2.4 µm scans: a segment with 20 voxels between points becomes 5 at level 2, and the scan data needed drops to about 1/64.
+* Every run needs a new output folder. The input is never changed.
+
+**Holes that stay closed to Mend.** A hole is left alone as a whole when any of its points is black in `mask.tif` or marked in `growth_exclusions.tif`, the file in which VC3D records points that must stay empty. This holds in every mode, `--slits` included. When VC3D grows a segment further, it writes a mask that is black at every hole, so Mend fills nothing by default. For such a segment add `--allow-masked-gaps`. It lifts the black mask only. A hole with a point marked in `growth_exclusions.tif` stays open either way. If one of these files is there but cannot be read, Mend stops.
+
+**Point spacing.** From 0.5 to 24 voxels between points. Tested on real scans at 2, 4, 8, 12 and 20. The largest single hole filled in these tests had 20,081 missing points. For one hole, Mend holds at most 2 GiB of scan at a time, all its buffers together. Solving, and the libraries that read the scan, need some memory on top. A hole that needs more, or is too large for the solver, stays open.
+
+## What it does to a hole
+
+1. **Rim.** Automatic tracers often leave folded or stretched points where a patch ran out. Mend takes out such points and their direct neighbors within eight points of a hole, thin spurs, and loose pieces of fewer than 64 points, and fills their places too. Wherever no fill is written, they are put back as they were. `--plan` already counts them as missing.
+2. **Neighbors.** Enclosed holes with fewer than four points between them are filled as one. Such joins can form a chain. The result needs four clean points around it.
+3. **Fill.** A smooth fill is moved along its normals toward the sheet the scan shows. Neighboring points should agree with each other and with the rim. That is the aim, not a guarantee.
+4. **Checks.** These points stay open:
+
+| Reason in `repair.json` | Meaning |
+|---|---|
+| folded or stretched cells | The two sides of the hole do not meet cleanly |
+| no sheet like the rim in the scan | The scan across the fill looks much less like a sheet than the scan across the traced rim does |
+| behind the next winding | The point lies on the wrong side of another winding of the same segment. This is checked only when enough windings are near and at least 90% of them are in the same order, and not with `--strict` or `--slits`. It counts from four points on, and from 0.5% of the hole, that lie more than four voxels behind |
+| the sheet turns back at the rim | The sheet bends away from the other side, so there is no direction to fill in |
+
+If less than half of a hole is sound, or another check of the solver fails, all of it stays open (`refused`). For every hole in the report, `missing` is `written` plus `left_open`.
+
+With `--strict` Mend never replaces a traced point, and it fills a hole completely or not at all, and only without any warning. This is close to how release 1.1 worked. The solver is the same; new are the joining of close holes, the larger size limits and the check for a sheet that turns back. Add `--include-flagged` to also fill holes with soft warnings.
+
+## Close stripes
 
 ```bash
-python -m mend segment.tifxyz reviewed-candidate.tifxyz \
-  --at 12 19 --volume volume.zarr/0 --max-read-mib 128
-python -m mend offline/gap offline/another \
-  --at 12 19 --volume offline/ct.npy --origin-xyz 0 0 0
+python -m mend segment.tifxyz filled.tifxyz --slits
 ```
 
-4. For a cataloged open scan, `--scan PHerc0009B` in place of `--volume …` explicitly enables anonymous HTTPS reads of public chunks. Verify that the full volume ID shown by `python -m mend --catalog` matches the mesh. A sample name alone is insufficient. Check the [data terms](https://scrollprize.org/data) for your use. The named reader excludes whole chunks crossing the high-z boundary in the recorded Grand Prize scans. A local array has no identity check or automatic reserved-region filter. Respect all plans for held-out regions and all data restrictions yourself.
+This fills runs of up to 12 missing points, in rows and in columns, also when they reach the edge of the segment. Both sides must be the right distance apart for the number of missing points. That leaves many steps in the surface alone, but it cannot tell every real step from a stripe. A hole with a switched-off point stays open as a whole. Other narrow gaps of this kind are filled too, also round holes up to 12 points across and parts of slightly wider ones. It uses the smooth fill and needs no scan: on the one mesh tested, the 2.4 µm mesh of [villa #2923](https://github.com/ScrollPrize/villa/issues/2923), that was closer to the undamaged surface than following the scan, on the parts of 11 stripes where both were tried. If the segment has other holes, run `--slits` first and a normal fill of its result after it, into another new folder.
 
-## Review a real hole on PHerc. 9B
+## Check the result
 
-The open [PHerc. 9B catalog](https://scrollprize.org/data_browser/PHerc0009B) includes surface 20250919064353 aligned to 20250521125136 at 8.64 µm. Read the [terms and credit](NOTICE.md) before using these commands. The first downloads 1,169,974 bytes of geometry and verifies all four files. The second requests 60 scan chunks, at most 120 MiB of raw CT. To use local geometry instead, replace `--fetch` with `--local` followed by the matching tifxyz path.
+| File | Content |
+|---|---|
+| `x.tif`, `y.tif`, `z.tif`, `meta.json` | The filled surface, with a new UUID |
+| `repair.tif` | White where a point was written, new or replaced at the rim |
+| `suspect.tif` | White where a written point has weak support in the scan |
+| `repair.json` | Each hole Mend looked at: what was missing, what was written, what stayed open and why. With `--at` only the selected holes, with `--slits` one entry for each stripe that could be filled. Holes left out because of a switched-off point are only counted there, by reason |
+| `mask.tif` | Which points are in use |
+| `growth_exclusions.tif` | Copied from the input when it has one |
+
+Open both surfaces in a viewer and look at a few slices through each large fill: both ends, the middle, and wherever `suspect.tif` is white. If the line leaves its sheet, keep the original there. Make new renders, flattenings and ink predictions from the filled surface. The old ones do not fit it.
+
+For one hole in `--strict` mode, Mend can draw the slices for you:
 
 ```bash
 python -m mend.example natural --natural --fetch
-python -m mend natural/segment natural/proposal --at 38 73 --scan PHerc0009B --max-read-mib 120 --sections
+python -m mend natural/segment natural/comparison --at 38 73 --scan PHerc0009B --max-read-mib 120 --strict --sections --compare --texture
 ```
 
-Expected output on the December 16, 2026 inputs
+This fetches a small public PHerc. 9B segment with a real hole and reads 120 MiB of the scan. Read the [data terms](NOTICE.md) first. `review.svg` shows two raw slices with the smooth fill and Mend drawn in, `texture.svg` the papyrus laid flat for both. Mend writes 82 points there and marks 24 of them as weak, because several layers are plausible.
 
-```text
-Saved natural/segment unchanged. The gap includes row 38, column 73.
-Saved natural/proposal/review.svg with two CT sections.
-Mend proposed 82 vertices. 0 components skipped. CT 125829120 bytes. Review natural/proposal/repair.json, repair.tif and suspect.tif before use.
-```
+With `--scan`, `--prioritize-area` picks the holes that together have the most missing points and fit the read limit. It plans before anything is read. If a hole will use the separate method for large rectangles (more than 10,000 points, 3 to 7 voxels apart, no other hole in its rim), the normal order is kept.
 
-Open `natural/proposal/review.svg`. The left side shows slices from the original scan. The right side draws the surface intersections over the same pixels. Check the red stretch near the middle of the second cut. The proposal passes through a region with several plausible layers. Mend left 60,668 original vertices intact and marked 24 of the 82 proposals for review. The gap has no reference inside it. This example shows what to inspect before adopting a repair.
-
-To compare the CT-guided proposal with simple interpolation, append `--compare` to the command with `--sections`. To try both commands, choose a new directory for the second run.
+## Repeat the main test
 
 ```bash
-python -m mend natural/segment natural/comparison --at 38 73 --scan PHerc0009B --max-read-mib 120 --sections --compare
+python -m examples.holes
+python -m examples.holes --fetch --sites 1
+python -m examples.holes --fetch --cache holes-ct --csv holes.csv
 ```
 
-The rightmost column now shows a biharmonic fill computed from visible XYZ alone. The cuts, grayscale limits and pixels are identical in all columns. `comparison.json` records the Euclidean separation between the two predictions at missing nodes, in scan voxels. On this example the average was 1.15 and the maximum 4.07. Neither value is an error against a known trace. The second mesh is for comparison only. The saved tifxyz and review flags are unchanged. Each invocation has its own read budget. Adding the comparison to a single invocation takes no extra CT reads.
+The first line only says how much would be read. The second does one place (36 MiB). The third does all 40 places and 280 holes (1.4 GB, about ten minutes) and prints the numbers of the README. Read the [data terms](NOTICE.md) first.
 
-### Follow the fibers through the hole
+[`examples/holes.csv`](examples/holes.csv) lists every hole: the trace, its Parquet file and row in ATLAS-15k, the scan, a checksum of the scan box, the shape, and the counts to expect. `examples/holes.npz` holds the 40 traces, cut to 51 x 51 points. If you have the ATLAS-15k files, `--check-atlas FOLDER` compares the two. With `--vc-mend PROGRAM` the same holes also go through the C++ version.
 
-Use all three switches in one command to see the raw sections and two flattened surfaces from one read.
-
-```bash
-python -m mend natural/segment natural/texture --at 38 73 --scan PHerc0009B --max-read-mib 120 --sections --compare --texture
-```
-
-Open `texture.svg` next to `review.svg`. Follow a fiber from the intact rim into the blue opening in the left panel. Compare where it continues on the two proposals. Then check the corresponding cuts and nearby raw planes. A fiber that looks continuous in texture can run along a different layer.
-
-* The left view hides every sample whose position or normal depends on a proposed vertex. Blue in either other view means the required CT was unavailable. No synthetic fill is added to these pixels.
-* All three panels use the same row and column coordinates. Each pixel averages trilinear samples one voxel on either side of the surface and at the surface. Display limits come from the 1st and 99.5th percentiles on the shared visible rim, rounded to byte values. A flat range falls back to the full byte scale. The views show scan intensity and cannot establish the presence of ink.
-* `texture.json` records the limits, support counts, sampling grid, spacing and nominal span. The image has at most 1,024 samples on its longer side. The scale uses median intact edge lengths and can vary locally. The XYZ proposal, flags and CT charge are unchanged. The command requires common visible CT to set contrast. If this fails, omit `--texture` to review the cuts alone.
-
-### Check the raw sections
-
-For your own surface, add `--sections` to a repair with exactly one `--at ROW COL` and a gap listed as `local` in the plan. The option reuses the same CT read. It saves static comparisons only when the solver writes points. Keep the images with the data and respect the same terms. They contain scan samples.
-
-* Each pair passes through the nearest integer section to the selected proposal. XY comes first. The second plane is XZ or YZ, chosen to cut across the local mesh. The arrows show how the native axes run across the page. Each cut uses a window of up to 448 × 448 voxels with a shared grayscale range across both cuts. The figure prints the window limits. Use the original CT to inspect intensities outside that range.
-* Lines intersect the triangles formed by the top-left to bottom-right diagonal of each grid cell. Cyan marks observed triangles. Yellow marks a triangle with at least one new vertex. Red takes priority when a triangle touches a vertex in `suspect.tif`. A cut tangent to a triangle can give no visible line. The overlay does not imply subvoxel accuracy.
-* Scale bars use the catalog pitch for public scans and raw voxels for local arrays. Inspect adjacent planes and both ends of the repair. If the line leaves the intended layer, keep the original and review the surrounding trace.
-
-## Choose which holes to attempt
-
-For multiple gaps on a public scan, Mend normally tries each component in order if the remaining read budget permits. With `--prioritize-area`, it instead finds the set of local boxes that covers the most missing nodes within that limit. Each node on one chart has the same nominal area. Ties favor more components, then fewer bytes, then earlier component IDs. The plan uses the visible boundary only. It cannot tell which proposals will pass review.
-
-To compare the two policies, use the same PHerc. 9B input prepared above. These commands make separate HTTPS requests. Run only after reviewing the scan terms.
-
-```bash
-python -m mend natural/segment natural/default --scan PHerc0009B --max-read-mib 256
-python -m mend natural/segment natural/area --scan PHerc0009B --max-read-mib 256 --prioritize-area
-```
-
-```text
-Mend proposed 192 vertices. 18 components skipped. CT 245366784 bytes. Review natural/default/repair.json, repair.tif and suspect.tif before use.
-Mend proposed 236 vertices. 19 components skipped. CT 251658240 bytes. Review natural/area/repair.json, repair.tif and suspect.tif before use.
-```
-
-The first run fills components 2, 3 and 14, with 51 proposed points marked for inspection. The second attempts 4, 14, 18 and 19. Two stay open for review. Components 4 and 14 contribute all 236 new points, including 58 marked for inspection. The gap at row 38 and column 73 is component 2, so only the first run fills it. A larger total can still miss the gap you care about. Use `--at` to request specific gaps.
-
-Read `schedule` in the second `repair.json` for the two sets of IDs, planned points and bytes. If a gap needs adaptive reads in band mode, Mend falls back to the original order for the entire selection. The option requires `--scan` and cannot be combined with `--sections`. All mask, exclusion and review checks still apply.
-
-## One surface, before and after hiding a patch
-
-The [PHerc. 800 catalog](https://scrollprize.org/data_browser/PHerc0800) supplies a 108 × 112 tracing aligned to scan 20250521135224 at 8.64 µm. Check its [terms and citation](NOTICE.md) before downloading. The 6,098 missing nodes at the edge belong to the open background. The public grid has no enclosed hole. The example keeps that grid unchanged in `demo/segment` and masks a 4 × 4 square on a second copy. Run once in an empty directory within the project. The first command fetches four public files. The last reads 27 CT chunks. Use a fresh destination when repeating.
-
-```bash
-python -m mend.example demo --fetch
-python -m mend demo/segment --plan
-python -m mend demo/segment demo/check --scan PHerc0800
-python -m mend demo/gap demo/filled --scan PHerc0800
-```
-
-Expected output on the December 16, 2026 inputs
-
-```text
-Saved demo/segment unchanged. In demo/gap only, removed rows 52–55 and columns 54–57.
-{"component": 1, "end_rc": [108, 112], "missing": 6098, "skip": "edge", "start_rc": [0, 0]}
-Mend proposed 0 vertices. 1 component skipped. CT 0 bytes. Review demo/check/repair.json, repair.tif and suspect.tif before use.
-Mend proposed 16 vertices. 1 component skipped. CT 56623104 bytes. Review demo/filled/repair.json, repair.tif and suspect.tif before use.
-```
-
-Compare the 16 white pixels in `demo/filled/repair.tif` with the corresponding original XYZ. Their mean Euclidean displacement from the withheld coordinates was 0.375 voxels. The largest was 0.942. These distances use all three axes, unlike the normal errors in the README. This controlled demonstration has a known answer. A natural hole does not. A proposal with no warnings can still be on a different layer.
-
-## Reproduce the geometry comparison
+## Repeat the release 1.1 test
 
 This optional benchmark measures masked reconstruction on **previously scored** traces. It leaves the input files unchanged. It can also make local annotated figures that include the source CT. Read [data conditions and attribution](NOTICE.md) first. Keep the inputs, figures and CSV out of a software release.
 
@@ -144,7 +107,7 @@ python -m examples.reproduce --study width --part 9
 ```
 
 1. Open the [November 2026 award list](https://scrollprize.org/winners) and follow **ATLAS-15k** by Samir Lerognon to the dataset. Use the `data` directory at revision `fabd0c5496d5584a5f4c5783ee60d471198e182f` (December 7, 2026, checked December 20). Put the actual `train-00009-of-00018.parquet` file in a directory named `atlas`. It takes 470,727,939 bytes. The program checks size and SHA-256 before reading the table. A pointer or a rewritten Parquet file will fail.
-2. Install the optional Parquet reader in the environment from Quick start. The tested release [PyArrow 26.0.1](https://arrow.apache.org/blog/2026/11/03/26.0.1-release/) dates to November 3, 2026, checked December 20. Mend itself does not require this package.
+2. Install the optional Parquet reader in the same environment. The tested release [PyArrow 26.0.1](https://arrow.apache.org/blog/2026/11/03/26.0.1-release/) dates to November 3, 2026, checked December 20. Mend itself does not require this package.
 3. Allow anonymous CT reads with `--fetch` after checking the terms. The first command below installs the reader. The second uses one shared CT box for three sizes on PHerc. 813 and charges 64 MiB. Keep `boxes` to repeat from disk. The final command makes the same measurements with no CT requests.
 
 ```bash
@@ -177,51 +140,37 @@ The full run visits 130 sites. The primary masks charge 2,086 MiB and the nested
 
 Means in the table give each physical scroll equal weight. Each error is the absolute displacement along the centered normal of the withheld tracing in voxels. First average within the gap, then within a scroll, then across scrolls. The runner also prints the equal-gap means. On the primary panel these are 0.410559 and 0.653671. The primary sample has 14 physical groups across 17 catalog entries, counting A and B together. All three widths use the same ten sites. Do not treat individual vertices or nested squares as independent trials.
 
-Both methods produced estimates for every mask. The 127 writes, 22 reviews and one refusal describe what the Mend output policy would do. The benchmark measures every estimate, including the refused one. A score row includes the method, source locator, policy, hidden count, error counts, mean and coordinate digest. It never writes a repaired surface. This command compares only the two implementations bundled here. The other published methods in the README have separate code, inputs and licenses.
+Both methods produced estimates for every mask. With the rules of `--strict` there are 127 writes, 22 reviews and one refusal. Release 1.1 gave the same numbers. The benchmark measures every estimate, including the refused one. A score row includes the method, source locator, policy, hidden count, error counts, mean and coordinate digest. It never writes a repaired surface. This command compares only the two implementations bundled here. The other published methods in the README have separate code, inputs and licenses.
 
-## Read the result
-
-| File | Interpretation |
-|---|---|
-| `meta.json`, `x.tif`, `y.tif`, `z.tif` | New geometry, deterministic UUID, preserved scale, bounds recomputed from valid nodes. Old derived maps and other optional channels are deliberately omitted. |
-| `mask.tif` | Node enablement, separate from the XYZ missing sentinel. If a finer input mask is provided, a zero anywhere in a node block disables that node. |
-| `repair.tif` | White wherever a new XYZ was written. Every other coordinate, including masked finite coordinates, is bitwise preserved. |
-| `suspect.tif` | White at some newly written points with weak support, a trough or high solve disagreement. These are local cues. Dark pixels can still be wrong. |
-| `repair.json` | Source and result digests, volume description, budget, decisions per component, half-open boxes, CT hashes, flags, written counts and diagnostics. |
-
-A zero process exit means a proposal directory was created. **Check `written` and each `skip`**. The tool can skip every gap. Incomplete runs may leave a directory without metadata. Do not load it. Use a fresh output directory for the next attempt.
-
-* By default a flagged component remains missing. `--include-flagged` can emit a soft warning case for inspection, including large rectangles. It cannot override a hard refusal such as severe distortion or an out-of-crop proposal.
-* Treat `check-frame`, `folded-rim`, `rough-rim` and `irregular-rim` as reasons to inspect the source mesh. Check `low-contrast`, `dark`, `trough`, `lost-profile`, `disagreement`, `unstable` and `search-limit` against the underlying CT. These diagnostics are heuristics. They cannot establish the correct frame, material or winding.
-* Leave `--allow-masked-gaps` off unless a disabled region of missing coordinates really should be repaired. It can enable masked sentinel pixels. Protected finite coordinates never change. Holes meeting a border, lacking four intact rows of rim, or sharing the repair window with another gap are skipped. Repairs from the same run never become anchors.
-* The default 256 MiB raw read budget is cumulative across components. Local reads count the requested dense boxes. Remote reads count whole 128³ chunks per request and may count repeated keys again. Metadata, network retries and memory overhead are additional. Large mode may read extra tiles after the first pass. Its plan reports initial cost. Check memory separately. A large local box can occupy gigabytes even when the stored tiles are sparse.
-* Use the original mesh, a separate proposal and several raw XY sections through the same gap. Inspect both edges of the repair, the middle and the largest changes. Follow fibers across multiple depths. If the surface crosses a void or steps to another layer, leave the original gap intact. Only after review should you regenerate derivatives such as flattenings and ink predictions.
-
-## Export for downstream readers
-
-Some older software treats a white pixel in `mask.tif` as sufficient evidence of a valid XYZ, even when a gap was left untouched. The Villa revision checked on December 15, 2026 checks coordinates first. For sharing with another tool, use this extra local step. It takes an original, unmodified proposal and a fresh destination.
-
-```bash
-python -m interop.mask offline/proposal offline/portable
-```
-
-The new copy has zero mask pixels for **all** unresolved nodes. XYZ, prior decisions and review maps stay intact. Its UUID and export record identify the change. Active points at Z = 0 cannot be exported for these older readers. The export will refuse a changed or incomplete proposal. Keep the original for future repairs. Masked gaps in the exported copy are protected unless explicitly enabled. This interoperability check follows the older reader model documented in tifxyz-doctor.
-
-## Python integration
+## Use it from Python
 
 ```python
 import numpy as np
+from mend.fill import fill
 from recto import surface
-from recto.repair import repair
 from recto.volume import Volume
 
-src = surface.read("offline/gap")
-suspect = np.zeros_like(src.enabled)
-with Volume("offline/ct.npy", limit_mib=8) as ct:
-    out, changed, log = repair(src, ct, locations=[(12, 19)], suspect=suspect)
-surface.write("offline/from-python", out, change=changed, report=log, suspect=suspect)
+# "filled.tifxyz" must not exist yet
+src = surface.read("segment.tifxyz")
+with Volume("volume.zarr/0", limit_mib=100_000) as ct:
+    out, changed, suspect, report = fill(src, ct)
+surface.write("filled.tifxyz", out, change=changed, suspect=suspect, report=report)
 ```
 
-Use `recto.repair.repair` for practical work. The lower-level `recto.guard.propose` assumes an already isolated local window and returns all estimates, including refused ones. Large rectangular gaps over 10,000 vertices at 3–7 voxel pitch use a separate tile-based path. The method never infers ink, recognizes letters, decides whether a missing surface exists, grows an open boundary or re-flattens a whole scroll.
+* `mend.fill.fill` does what the command does. `mend.fill.fill_slits(src)` closes stripes.
+* `mend.windings.Walls` and `mend.windings.switches` find places where a segment with several windings passes through its own neighbor. `mend.windings.reopen` cuts such a patch out, together with the folded points around it, so it can be filled again.
+* `recto.guard.propose` solves a single window and returns the estimate with all its warnings.
 
-Original software under [MIT](LICENSE). Read [the credits and separate data terms](NOTICE.md) before using or sharing any derived output.
+## Older readers
+
+Software that looks only at `mask.tif` can take an open hole for traced points. This writes a copy whose mask is also black at every open point:
+
+```bash
+python -m interop.mask filled.tifxyz portable.tifxyz
+```
+
+Use the copy for that software only. Mend itself treats black points as switched off.
+
+## Draw the comparison pictures
+
+`examples/pictures.py` holds the drawing functions behind the pictures in the README. `images/gallery.csv` names the trace, gap and counts for each one.

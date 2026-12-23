@@ -1,55 +1,110 @@
 # Mend
 
-A hole in a papyrus trace interrupts the fibers in a flattened image. Filling it by smooth interpolation can follow a neighboring layer. Mend checks the CT along the estimated surface normal and writes a second tifxyz grid for comparison. It keeps every observed vertex fixed. It runs on CPU without model weights.
+**Fill the holes in a traced papyrus surface by following the CT scan.**
 
-## Try it
+![The same hole in PHerc. 800, filled smoothly and with Mend. The smooth fill misses 2,410 of 6,561 points, Mend 215.](images/top.png)
 
-From a fresh Python environment, install with `python -m pip install -r requirements-runtime.txt`. Then use the original tifxyz and its matching level-zero array.
+A smooth fill guesses a curve across the hole. Mend starts from that curve and moves it along its normals toward the sheet the scan shows. The aim is a fill on the right sheet, with fibers that carry on. Points that fail one of its checks stay open, and a report gives the reason.
+
+It reads and writes tifxyz, runs on the CPU, and needs no model or weights.
+
+*This hole was picked because it shows the effect clearly. The [gallery](#gallery) below was picked by a rule.*
+
+## Use it
 
 ```bash
-python -m mend segment.tifxyz --plan
-python -m mend segment.tifxyz proposal.tifxyz --volume volume.zarr/0
+git clone https://github.com/snesan821/mend && cd mend
+python -m pip install -r requirements-runtime.txt
+python -m mend segment.tifxyz filled.tifxyz --volume volume.zarr/0
 ```
 
-Open the original and the proposal together. White in `repair.tif` marks the new points. Check those points in raw CT across both edges and the middle. A zero exit can mean every gap was skipped. Read `repair.json` for the reason. The [guide](GUIDE.md) includes a real PHerc. 9B hole, a controlled PHerc. 800 example, an offline test and Python integration.
-
-For a single local gap, add `--at ROW COL --sections` to the second command. Open `review.svg` beside the new grid to see two cuts of raw CT, each paired with the same cut under the mesh. A red line touches a point marked for review. The figure uses the CT already read by the solver.
-
-With `--sections --compare`, the same two cuts also show how a biharmonic fill would track the scan. Add `--texture` to [follow the fibers](GUIDE.md#follow-the-fibers-through-the-hole) across both estimates in `texture.svg`. Inspect differences against the original slices. These comparisons reuse the same CT read and leave the output grid unchanged.
-
-For several gaps on the same public scan, `--prioritize-area` chooses which local repairs to try under the read limit. It can skip a hole the default would fill. See [the two PHerc. 9B runs](GUIDE.md#choose-which-holes-to-attempt).
-
-## What changed in testing
-
-* **39 of 54,782** hidden vertices missed by more than four voxels along the reference normal. Biharmonic interpolation missed 499, RF missed 1,564 and Villa's default fill missed 1,886. The test covered 120 gaps from 14 physical scroll groups. It includes soft warnings.
-* **3.905%** exceeded four voxels on 80-node squares at ten fresh sites on ten physical scrolls. The lowest alternative was RF at 7.678%. On 20-node squares, biharmonic interpolation had the fewest large misses.
-* **0.196 s** median solve time over all 120 gaps. One Intel Core i7-11800H thread, CT already in memory. Download and file handling can take longer.
+`volume.zarr/0` is the full-resolution array the segment was traced on. The command prints a summary:
 
 ```text
-Vertices beyond four voxels (%)    20 × 20   40 × 40   80 × 80
-Mend                                 1.125     1.600     3.905   ██
-RF                                   4.475     8.506     7.678   ████
-SurfNet S5                           1.750    14.200    26.956   █████████████
-Biharmonic                           0.075     9.219    30.283   ███████████████
-Villa                                2.175    24.256    50.142   █████████████████████████
+Mend filled 650 points: 6 holes completely, 0 in part, 3 left open. 0 damaged rim points replaced.
+       2 holes: open to the edge of the segment
+       1 hole: fewer than four traced points between the hole and the edge
 ```
 
-Bars show the 80-node rates. We hid three nested squares on each trace. All five methods returned all 30 proposals. RF and SurfNet S5 used the same limited scan box as Mend, with zero outside it. This tests a local crop. Full scan access could change the comparison.
+Open `filled.tifxyz` next to the original. Written points are white in `repair.tif`, weak ones also in `suspect.tif`, and `repair.json` lists each hole Mend looked at. The original is never changed.
 
-**Try the comparison yourself.** Run `python -m examples.reproduce` for a download plan. The [benchmark guide](GUIDE.md#reproduce-the-geometry-comparison) shows how to regenerate all 150 Mend and biharmonic comparisons or start with a single tracing. Each optional width figure puts both repairs beside the original tracing and overlays their contours on a shared CT slice. Inspect PHerc. 813 at 80 vertices across, then PHerc. 826 at 20. The latter has 40 large misses with Mend and none with interpolation. All review and refusal cases count.
+A hole with a point that is switched off stays open as a whole. Points are switched off by black in `mask.tif` or a mark in `growth_exclusions.tif`. **When VC3D has grown a segment further, its mask is black at every hole, and Mend fills nothing.** Add `--allow-masked-gaps` for such a segment. Marked points are never filled, with or without it.
 
-In a survey of public segments, the defaults proposed 135 fills in 46 of 232 folders, using one alignment per folder. They covered 1.62% of estimated missing grid area. Under the same 256 MiB allowance per grid, the optional area setting raised this to 3.10% overall. Six folders lost coverage. We do not know the correct points inside the natural gaps.
+* `--plan` lists the holes without reading the scan.
+* `--at ROW COLUMN` fills only the hole at that point, together with enclosed holes joined to it (fewer than four points apart).
+* `--slits` closes stripes up to 12 missing points wide, such as those in [villa #2923](https://github.com/ScrollPrize/villa/issues/2923). It needs no scan.
+* `--level 2` with `--scan` reads a coarser copy of a 2.4 µm public scan, for segments with 20 voxels between points.
+* `--strict` never replaces a traced point and fills only holes without any warning. `--include-flagged` also fills those with soft warnings.
 
-On two previously studied PHerc. 1447 windings we also hid 32 gaps and checked what happened to a fixed ink reader. Biharmonic interpolation stayed closer to the original trace on 27 of 32 holes and gave higher ink average precision on both windings. It won on mean normal error on all eight narrow slits. Compare both approaches before accepting a repair.
+The [guide](GUIDE.md) covers public scans, checking a fill, and use from Python.
 
-The accuracy tests hid parts of existing traces on real CT. The reference can be inaccurate. The four-voxel threshold measures error. A sheet change needs separate evidence. On the 120 gaps, mean absolute normal error was 0.4065 voxels against 0.5307 for a hindsight choice among nine alternatives. A separate 14-gap native test went the other way, 0.8593 against 0.8094. The hindsight comparison includes refiners applied outside their intended use. See the appendix below.
+## Numbers
 
-## When to leave a gap open
+Holes were hidden in existing traces, filled, and compared with what had been there. A point is missed when it lies more than 4 voxels from the trace, measured along the trace's normal. The table scores the solver's **estimates** for every hidden point, before any point is left open.
 
-Use this on an isolated hole with at least four rows of sound surrounding geometry. Mend skips exposed borders and ambiguous or unsupported gaps by default. A real tear can be physically impossible to fill. Of 104 proposals the default checks would write on the 120-gap test, 13 had at least one vertex more than four voxels from the trace along its normal. Those 13 accounted for 35 of the 39 large misses. Inspect the entire repair, including unmarked points.
+| Estimates | Points | Mend missed | Smooth fill missed | Holes without a miss |
+|---|---:|---:|---:|---:|
+| 280 holes: 7 overlapping shapes at each of 40 places on 9 scrolls | 172,040 | **0.82%** | 6.82% | **221** against 174 |
+| Of those, the 200 holes up to 120 voxels long | 54,520 | **0.14%** | 0.90% | **191** against 169 |
+| Release 1.1 test, 120 holes on 14 scrolls | 54,782 | **0.07%** | 0.91% | |
 
-## Appendix on comparisons
+The 40 places were kept out of tuning the solver, which was frozen before these estimates were scored. The rule for leaving points open was changed after a first look at this test, as described below. In the release 1.1 test the RF frame solver missed 2.85% and villa's own hole fill 3.44%.
 
-Villa's default fill and biharmonic interpolation use geometry alone. The RF frame solver and the five-run SurfNet S5 with base weights use CT. The 1,564 figure uses RF with the original volume context. A later 120-gap check with S5 limited to the local box yielded 1,047 misses. Both comparisons were added after the original Mend results. Neither supplied an initial estimate to Mend. Several used Chase Hendrick's tools for refining complete surfaces, applied after interpolating a hole. That experiment measures the combination and cannot establish how those refiners perform in their intended setting. The nine-way choice used the hidden answer for each gap. Such a choice is unavailable when repairing a real surface. No claim of overall superiority.
+**What the command writes.** The normal command leaves some points open. On the same holes, each in a small window of its trace, it fills 266 of 280, 252 of them completely. It writes 149,400 of the hidden points and misses 0.74% of those. It also replaces 574 damaged rim points, which are not scored. The other 14 have no clean rim once damaged points are taken out: nine reach the edge of the window, three have another opening in the rim, and two have too narrow a rim. The rule for leaving points open was changed once after these holes had been scored with it, so these written points are not a blind test. The estimates do not depend on that rule.
 
-[MIT license](LICENSE) · [Data conditions and credit](NOTICE.md). The package is code only. It contains no scans, traces, weights or measurements at individual coordinates.
+**Repeat it:** `python -m examples.holes --fetch` reads 1.4 GB of public scan and repeats the 280 holes, estimates and written points, in about ten minutes. [`examples/holes.csv`](examples/holes.csv) lists all 280 holes.
+
+**Spacing.** On 10 older places, estimates for the same holes at different distances between points:
+
+| Hole | At 4 voxels per point: Mend | smooth | At 20: Mend | smooth | Median time at 4, one CPU thread |
+|---|---:|---:|---:|---:|---:|
+| 80 voxels across, 20 holes | 0.83% | 0.07% | 1.05% | 4.21% | 0.3 s |
+| 160 voxels across, 16 holes | 1.68% | 7.65% | 3.46% | 17.12% | 0.9 s |
+| 320 voxels across, 14 holes | 3.70% | 29.04% | not tested | | 5.3 s |
+
+Each row compares the same holes. Mend refused two more holes of 320 voxels at 4 voxels per point, and they are not in the row or its time. On small holes the smooth fill can be the better one, as in the first row.
+
+**Stripes.** The mesh of villa #2923 is the one mesh tested. Its 43 stripes have 715,536 points, and `--slits` fills all but 1,128. The surface from before the stripes were lost gives an answer for 713,948 of the filled points. Mend misses 3.0% of those, straight lines between the two sides 8.4%. It also fills 4,624 points of other narrow gaps.
+
+## Gallery
+
+One picture for each scroll in the new test. The rule, written down before any was drawn: take the holes 160 voxels across, order them by Mend's mean error, show the middle one (the worse of the two middle ones). The last picture is the hole with the most missed points in the whole test.
+
+| | |
+|---|---|
+| ![PHerc. 125](images/PHerc0125.jpg) | ![PHerc. 175A](images/PHerc0175A.jpg) |
+| ![PHerc. 800](images/PHerc0800.jpg) | ![PHerc. 813](images/PHerc0813.jpg) |
+| ![PHerc. 826](images/PHerc0826.jpg) | ![PHerc. 846A](images/PHerc0846A.jpg) |
+| ![PHerc. 1203](images/PHerc1203.jpg) | ![PHerc. 1218](images/PHerc1218.jpg) |
+| ![PHerc. 1545](images/PHerc1545.jpg) | ![Mend's worst case](images/worst.jpg) |
+
+## In VC3D
+
+[`vc3d/`](vc3d) adds Mend to VC3D: a command, `vc_mend`, and a menu entry, **Fill Holes from CT (Mend)**, when you right-click a surface that is in the project's object store. It fills the holes from the volume you have open and saves the result as a new surface.
+
+<img src="images/vc3d-menu.png" width="225" alt="VC3D's surface menu with the entry Fill Holes from CT (Mend)">
+
+```bash
+vc_mend --volume volume.zarr --input segment.tifxyz --output filled.tifxyz
+```
+
+This is a patch for now, so VC3D has to be built from source: [how to build it](vc3d/README.md). On the 280 holes above both versions wrote the same points, at most 0.00002 voxel apart.
+
+## How it decides
+
+1. Folded or stretched points near a hole are taken out, with their neighbors, thin spurs and loose pieces under 64 points. Where no fill is written, they are put back. Enclosed holes with fewer than four points between them are filled as one, and such joins can form a chain.
+2. The smooth fill is moved along its normals toward positions where neighboring points agree with each other and with the rim in the scan.
+3. Points stay open where cells fold, where the scan shows no sheet like the one at the rim, and where the sheet turns back at the rim. If at least 90% of the nearby windings are in the same order, points that land behind the next winding stay open too, once a hole has enough of them to count. If less than half of a hole is sound, or the solver refuses it, all of it stays open.
+
+## Limits
+
+* Check the result in the scan before you use it. A fill can pass every check and still follow the wrong layer.
+* The tests measure distance to an existing trace, which can itself be wrong. They do not measure whether the layer is right, whether fibers carry on, or whether text gets easier to read.
+* Hidden holes lie in papyrus that somebody could trace. Real holes may be harder.
+* On two PHerc. 1447 windings, a smooth fill kept ink readings closer to the original than Mend 1.1 did.
+* `--slits` uses the smooth fill, because on the one mesh tested, on parts of 11 stripes, it was closer than following the scan.
+* Mend fills holes in surfaces. It does not repair voxel labels, extend a segment past its edge, or find ink.
+
+## Credits
+
+[MIT license](LICENSE) for the Python code, [GPL-3.0](vc3d/LICENSE) for the villa patches. The pictures contain scan data and are [CC BY-NC 4.0](NOTICE.md#pictures). CT scans by the [Vesuvius Challenge](https://scrollprize.org/data). The test traces are [ATLAS-15k](https://huggingface.co/datasets/Qualzz20/ATLAS-15k) by Samir Lerognon. Development and testing used AI assistance.
