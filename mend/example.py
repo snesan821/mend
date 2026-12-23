@@ -11,7 +11,7 @@ import hashlib
 from pathlib import Path
 
 from recto import surface
-from recto.volume import HOST
+from recto.volume import FAILED, HOST, Refused, reason
 
 SOURCE = (HOST + "PHerc0800/segments/20251028213516-auto_grown_20251028213516907/"
           "mesh/20251028213516-on-20250521135224-8.64um.tifxyz/")
@@ -45,11 +45,15 @@ def geometry(local, natural):
     with session as client:
         for name, sha in files.items():
             if local is None:
-                with client.get(url + name, timeout=(10, 40), allow_redirects=False, stream=True) as r:
-                    size = int(r.headers.get("Content-Length", 0))
-                    if r.status_code != 200 or not 0 < size < 500_000:
-                        raise OSError(f"Unexpected response for {name}")
-                    data = r.content
+                try:
+                    with client.get(url + name, timeout=(10, 40), allow_redirects=False, stream=True) as r:
+                        if r.status_code != 200:
+                            raise Refused(r.status_code)
+                        if not 0 < int(r.headers.get("Content-Length", 0)) < 500_000:
+                            raise OSError
+                        data = r.content
+                except FAILED as error:
+                    raise OSError(f"Cannot fetch {name} from {url}: {reason(error)}") from None
             else:
                 data = (local / name).read_bytes()
             if hashlib.sha256(data).hexdigest() != sha:

@@ -29,8 +29,125 @@ def bounds(visible):
             np.ceil(visible.max(0)).astype(int) + 22)
 
 
+MAX_SCAN = 2**31     # bytes of scan held in memory for one hole, in all buffers together
+READING = 4*128**3   # of these, kept free for the block being read, unpacked and copied
+
+
+def check_memory(held):
+    """Stop before a read that would leave more than MAX_SCAN bytes of scan in memory."""
+    if held+READING > MAX_SCAN:
+        raise ValueError("oversize-volume")
+
+
+def near_keys(lo, hi, points):
+    """XYZ numbers of the 128³ blocks that hold one of the points inside a box."""
+    lo, hi = np.asarray(lo), np.asarray(hi)
+    inside = np.all((points >= lo) & (points < hi), axis=1)
+    keys = np.floor(points[inside]/128).astype(np.int64)
+    if not len(keys):
+        return keys
+    # One integer per block sorts much faster than rows of three.
+    first = keys.min(0)
+    span = keys.max(0)-first+1
+    code = np.unique(((keys-first) @ (span[1]*span[2], span[2], 1)))
+    return np.stack((code//(span[1]*span[2]), code//span[2] % span[1], code % span[2]), 1)+first
+
+
+class Blocks:
+    """A CT box of which only some 128³ blocks are held. The rest reads as zero.
+
+    It stands in for a dense ZYX array wherever `recto.geometry.sample` is used.
+    """
+    dtype, ndim = np.dtype(np.uint8), 3
+
+    def __init__(self, lo, hi, keys):
+        check_memory(len(keys)*128**3)
+        self.lo, self.hi = np.asarray(lo, np.int64), np.asarray(hi, np.int64)
+        self.shape = tuple(int(n) for n in (self.hi-self.lo)[::-1])
+        self.keys = np.asarray(keys, np.int64).reshape(-1, 3)
+        self.first = self.keys.min(0, initial=2**40)
+        self.span = self.keys.max(0, initial=-1)-self.first+3
+        code = self._code(self.keys)
+        self.order = np.argsort(code)
+        self.codes = code[self.order]
+        self.data = np.zeros((len(self.keys), 128, 128, 128), np.uint8)
+
+    def _code(self, k):
+        k = k-self.first
+        return (k[..., 2]*self.span[1]+k[..., 1])*self.span[0]+k[..., 0]
+
+    def _slot(self, k):
+        """Index of each block in `data`, or -1."""
+        if not len(self.keys):
+            return np.full(k.shape[:-1], -1)
+        code = self._code(k)
+        at = np.minimum(np.searchsorted(self.codes, code), len(self.codes)-1)
+        inside = np.all((k >= self.first) & (k < self.first+self.span-2), axis=-1)
+        return np.where(inside & (self.codes[at] == code), self.order[at], -1)
+
+    def _values(self, slot, p):
+        q = p % 128
+        out = np.zeros(slot.shape, np.uint8)
+        ok = slot >= 0
+        out[ok] = self.data[slot[ok], q[ok, 2], q[ok, 1], q[ok, 0]]
+        return out
+
+    def sample(self, xyz):
+        """Trilinear, clamped to the box, as scipy's map_coordinates does it for a dense array."""
+        p = np.clip(np.asarray(xyz, float).reshape(-1, 3), 0, np.array(self.shape[::-1])-1)
+        i = np.floor(p).astype(np.int64)
+        f = p-i
+        j = np.minimum(i+1, np.array(self.shape[::-1])-1)+self.lo
+        i += self.lo
+        home = self._slot(i//128)
+        crossing = j//128 != i//128
+        out = np.zeros(len(p))
+        for corner in np.ndindex(2, 2, 2):
+            c = np.array(corner, bool)
+            at = np.where(c, j, i)
+            slot = home
+            moved = crossing[:, c].any(1)
+            if moved.any():
+                slot = home.copy()
+                slot[moved] = self._slot(at[moved]//128)
+            out += np.prod(np.where(c, f, 1-f), axis=1)*self._values(slot, at)
+        return out.astype(np.float32).reshape(np.shape(xyz)[:-1])
+
+    def __getitem__(self, index):
+        """A dense copy of a small part, by ZYX slices."""
+        z, y, x = (np.arange(n)[s] for n, s in zip(self.shape, index))
+        p = np.stack(np.meshgrid(x, y, z, indexing="ij"), -1).transpose(2, 1, 0, 3)+self.lo
+        return self._values(self._slot(p//128), p)
+
+
 def chunk_ranges(lo, hi):
     return [range(int(a)//128, (int(b)-1)//128+1) for a, b in zip(lo, hi)]
+
+
+class Refused(OSError):
+    """An answer with another HTTP status than 200."""
+    def __init__(self, status):
+        super().__init__(f"HTTP {int(status)}")
+
+
+# What a request can raise, also over an answer that is not what it should be.
+FAILED = (OSError, ValueError, SyntaxError)
+
+
+def reason(error):
+    """The HTTP status or the kind of a failure. Its own text can repeat what the server sent."""
+    return str(error) if isinstance(error, Refused) else type(error).__name__
+
+
+def read_header(client, url):
+    """The JSON header of a public array."""
+    try:
+        with client.get(url+"/.zarray", timeout=(10,30)) as reply:
+            if reply.status_code != 200:
+                raise Refused(reply.status_code)
+            return reply.json()
+    except FAILED as error:
+        raise OSError(f"cannot read the scan header at {url}: {reason(error)}") from None
 
 
 def get_bytes(client, url):
@@ -44,23 +161,24 @@ def get_bytes(client, url):
                     key = url[len(HOST):]
                     listing = client.get(HOST, params={"list-type":"2","prefix":key},
                                          timeout=(10,30))
-                    listing.raise_for_status()
+                    if listing.status_code != 200:
+                        raise Refused(listing.status_code)
                     root = ElementTree.fromstring(listing.content)
                     if (root.findtext("{*}Prefix")==key and
                         root.findtext("{*}IsTruncated")=="false" and
                         key not in {node.text for node in root.findall(".//{*}Key")}):
                         return None
                 if r.status_code != 200:
-                    raise OSError(f"HTTP {r.status_code}")
+                    raise Refused(r.status_code)
                 if int(r.headers.get("Content-Length","0")) != 128**3:
                     raise OSError("unexpected byte count")
                 blob = r.content
             if len(blob) != 128**3:
                 raise OSError("short read")
             return blob
-        except OSError as error:
+        except FAILED as error:
             if retry == 4:
-                raise RuntimeError(f"chunk download failed for {url}: {type(error).__name__}") from None
+                raise RuntimeError(f"chunk download failed for {url}: {reason(error)}") from None
             time.sleep(2**retry)
 
 
@@ -110,12 +228,18 @@ class Volume:
                 raise ValueError("Invalid scan configuration")
         else:
             file = Path(path)
-            if file.suffix == ".npy":
-                self.array = np.load(file, mmap_mode="r", allow_pickle=False)
-            else:
-                import zarr
-                zarr.config.set({"async.concurrency":1, "threading.max_workers":1})
-                self.array = zarr.open_array(store=str(file), mode="r")
+            if not file.exists():
+                raise ValueError(f"There is no scan at {file}")
+            try:
+                if file.suffix == ".npy":
+                    self.array = np.load(file, mmap_mode="r", allow_pickle=False)
+                else:
+                    import zarr
+                    zarr.config.set({"async.concurrency":1, "threading.max_workers":1})
+                    self.array = zarr.open_array(store=str(file), mode="r")
+            except Exception:
+                raise ValueError(f"{file} is not a readable scan array. Give the full-resolution array "
+                                 "inside an OME-Zarr, such as volume.zarr/0, or a .npy file") from None
             if self.array.ndim!=3 or self.array.dtype != np.uint8:
                 raise ValueError("A local array must be native uint8 ZYX")
             self.shape = np.array(self.array.shape[::-1])
@@ -133,13 +257,11 @@ class Volume:
         import requests
         self.client = requests.Session()
         self.client.trust_env = False
-        reply = self.client.get(self.url+"/.zarray",timeout=(10,30))
-        reply.raise_for_status()
-        header = reply.json()
+        header = read_header(self.client, self.url)
         expected = dict(shape=self.description["shape_zyx"], chunks=[128]*3,
                         compressor=None, order="C", fill_value=0,
                         zarr_format=2, dimension_separator="/", dtype="|u1")
-        if any(header.get(k)!=v for k,v in expected.items()) or header.get("filters"):
+        if not isinstance(header, dict) or any(header.get(k)!=v for k,v in expected.items()) or header.get("filters"):
             raise ValueError("Public array format differs from verified catalog")
 
     def read(self, lo, hi):
@@ -156,19 +278,67 @@ class Volume:
         self.consumed += size
         if self.remote:
             if self.client is None:
-                self._connect()
+                try:
+                    self._connect()
+                except Exception:
+                    self.__exit__()
+                    self.client = None      # the next read checks the header again
+                    raise
             ct, hashes = chunks(self.client, self.url, a, b)
         else:
-            ct = np.asarray(self.array[tuple(slice(i,j) for i,j in zip(a,b))[::-1]])
+            try:
+                ct = np.asarray(self.array[tuple(slice(i,j) for i,j in zip(a,b))[::-1]])
+            except MemoryError:
+                raise
+            except Exception as error:
+                raise OSError(f"The scan is damaged: cannot read the box from {a.tolist()} to {b.tolist()} "
+                              f"({type(error).__name__})") from None
             hashes = {}
         if ct.shape!=tuple((b-a)[::-1]):
             raise ValueError("Invalid CT extent")
         return ct, dict(lo_xyz=lo.tolist(), hi_xyz=hi.tolist(),
                         ct_sha256=digest(ct), chunks=hashes, charged_bytes=size)
 
-    def read_tiles(self, keys):
+    def read_near(self, lo, hi, points):
+        """Like read, but only the 128³ blocks that hold one of the points are loaded."""
+        return self.read_blocks(lo, hi, near_keys(lo, hi, points))
+
+    def read_blocks(self, lo, hi, keys):
+        """Like read, but only the given 128³ blocks are loaded.
+
+        Used for gaps on strongly curved sheets, where the box is far larger
+        than the band around the surface. Everything is checked before the
+        first block is read, and memory stays below MAX_SCAN.
+        """
+        lo, hi = np.asarray(lo), np.asarray(hi)
+        if not len(keys):
+            raise ValueError("CT box outside array")
+        ct = Blocks(lo, hi, keys)
+        ranges = [(np.maximum(lo, key*128), np.minimum(hi, key*128+128)) for key in keys]
+        low, high = np.min([a for a, _ in ranges], 0)-self.origin, np.max([b for _, b in ranges], 0)-self.origin
+        if np.any(low < 0) or np.any(high > self.shape):
+            raise ValueError("CT box outside array")
+        if self.remote and self.ceiling and (high[2]+127)//128*128 > self.ceiling:
+            raise ValueError("Storage chunk intersects reserved z")
+        size = sum(128**3 if self.remote else int(np.prod(b-a)) for a, b in ranges)
+        if self.consumed+size > self.limit:
+            raise ValueError("CT read budget exceeded")
+        hashes, parts = {}, []
+        for k, (key, (a, b)) in enumerate(zip(keys, ranges)):
+            block, source = self.read(a, b)
+            ct.data[k][tuple(slice(i, j) for i, j in zip(a-key*128, b-key*128))[::-1]] = block
+            hashes.update(source["chunks"])
+            parts.append(source["ct_sha256"])
+        record = hashlib.sha256("".join(parts).encode()).hexdigest()
+        return ct, dict(lo_xyz=lo.tolist(), hi_xyz=hi.tolist(), blocks=len(keys),
+                        ct_sha256=record, chunks=hashes, charged_bytes=size)
+
+    def read_tiles(self, keys, *, into=None, first=None, held=0):
         """Gather aligned 16³ sub-blocks in requested ZYX order, charging one box per 128³ chunk.
 
+        With `into`, a dense ZYX array whose corner is block `first`, the tiles
+        go straight to their place in it and are not held a second time. `held`
+        counts scan bytes the caller keeps meanwhile, for the memory limit.
         Plan the entire batch before reading any data. Count the containing sub-box
         for a local file, the whole source chunk for a remote array. A later call
         may charge the same source chunk again. No persistent volume cache.
@@ -180,6 +350,7 @@ class Volume:
             raise ValueError("Require integer tile keys in ZYX order")
         if len(keys) * BLOCK**3 > self.limit - self.consumed:
             raise ValueError("CT read budget exceeded")
+        check_memory(held + (len(keys)*BLOCK**3 if into is None else into.nbytes))
         if (np.any(keys.min(0)[::-1]*BLOCK < self.origin)
                 or np.any((keys.max(0)[::-1]+1)*BLOCK > self.origin+self.shape)):
             raise ValueError("CT tile outside array")
@@ -201,13 +372,28 @@ class Volume:
             batches.append((indices, lo, hi))
         if required > self.limit-self.consumed:
             raise ValueError("CT read budget exceeded")
-        data = np.empty((len(keys), BLOCK, BLOCK, BLOCK), dtype=np.uint8)
+        if into is None:
+            data = np.empty((len(keys), BLOCK, BLOCK, BLOCK), dtype=np.uint8)
+        else:
+            blocks = into.reshape(tuple(i for n in into.shape for i in (n//BLOCK,BLOCK))).transpose(0,2,4,1,3,5)
+            at = keys-first
         hashes = {}
         for indices, lo, hi in batches:
             ct, source = self.read(lo, hi)
             hashes.update(source["chunks"])
             tiles = ct.reshape(tuple(i for n in ct.shape for i in (n//BLOCK,BLOCK)))
             idx = keys[indices]-lo[::-1]//BLOCK
-            data[indices] = tiles.transpose(0,2,4,1,3,5)[tuple(idx.T)]
+            part = tiles.transpose(0,2,4,1,3,5)[tuple(idx.T)]
+            if into is None:
+                data[indices] = part
+            else:
+                blocks[tuple(at[indices].T)] = part
+        if into is None:
+            data_sha256 = digest(data)
+        else:
+            data, total = into, hashlib.sha256()
+            for i in range(0, len(keys), 512):      # the same bytes in the same order as above
+                total.update(np.ascontiguousarray(blocks[tuple(at[i:i+512].T)]))
+            data_sha256 = total.hexdigest()
         return data, dict(tiles=len(keys), keys_sha256=digest(keys.astype("<i4")),
-                          ct_sha256=digest(data), charged_bytes=required, chunks=hashes)
+                          ct_sha256=data_sha256, charged_bytes=required, chunks=hashes)

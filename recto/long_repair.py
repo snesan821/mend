@@ -13,9 +13,10 @@ from .solver import finish, rim_bend
 from .surface import digest
 
 
-def extra_tiles(volume, batches, arrays):
+def extra_tiles(volume, batches, arrays, ct):
+    """More tiles next to the box `ct`. Both count toward the memory limit."""
     keys = np.unique(np.concatenate(list(arrays)), axis=0)
-    values, record = volume.read_tiles(keys)
+    values, record = volume.read_tiles(keys, held=ct.nbytes)
     batches.append(record)
     return Tiles(keys, values).sample
 
@@ -26,13 +27,10 @@ def band_repair(damaged, volume, lo, hi, mask, record):
     The bounding box is only an address space. Every used interpolation stencil
     comes from the certified band or a separately gathered set of source tiles.
     """
-    keys = np.argwhere(mask)+lo[::-1]//BLOCK
-    values, source = volume.read_tiles(keys)
-    batches = record["batches"] = [source]
+    first = lo[::-1]//BLOCK
     ct = np.zeros((hi-lo)[::-1], dtype=np.uint8)
-    blocks = ct.reshape(tuple(i for n in ct.shape for i in (n//BLOCK,BLOCK)))
-    blocks.transpose(0,2,4,1,3,5)[mask] = values
-    del values, blocks
+    _, source = volume.read_tiles(np.argwhere(mask)+first, into=ct, first=first)
+    batches = record["batches"] = [source]
 
     field = initialize(damaged, ct, lo)
     m = field.missing
@@ -41,7 +39,7 @@ def band_repair(damaged, volume, lo, hi, mask, record):
                 initial=field.log, profile_sha256=digest(field.raw))
     sampler = None
     if any(x["clipped"] for x in field.log):
-        sampler = extra_tiles(volume, batches, (neighborhood(pts) for _,_,pts in extensions(field,lo)))
+        sampler = extra_tiles(volume, batches, (neighborhood(pts) for _,_,pts in extensions(field,lo)), ct)
     h, log = expand(field, lo, sampler)
     del sampler
     diag["extension"] = log
@@ -55,7 +53,7 @@ def band_repair(damaged, volume, lo, hi, mask, record):
     if far.any():
         pts = p[far][:,None,:]+lo+n[far][:,None,:]*depths[:,None]
         flat = pts.reshape(-1,3)
-        sampler = extra_tiles(volume, batches, [neighborhood(flat)])
+        sampler = extra_tiles(volume, batches, [neighborhood(flat)], ct)
         raw[far] = sampler(flat).reshape(-1,len(depths))
     q, polish = refine(p,m,n,raw)
     diag.update(polish=polish, refinement_sha256=digest(raw),

@@ -65,7 +65,7 @@ class Transport(unittest.TestCase):
             surface.write(src, plane())
             text = io.StringIO()
             with redirect_stdout(text), patch.object(Scan, "_connect", side_effect=AssertionError):
-                self.assertEqual(main([str(src), str(dest), "--scan", "PHerc0800", "--max-read-mib", "1"]), 0)
+                self.assertEqual(main([str(src), str(dest), "--strict", "--scan", "PHerc0800", "--max-read-mib", "1"]), 0)
             self.assertIn(DISPLAY_NAME + " proposed 0 vertices.", text.getvalue())
             report = json.loads((dest/"repair.json").read_text())
             self.assertEqual(report["charged_bytes"], 0)

@@ -25,7 +25,7 @@ def demo(root):
     src,dst = root/"gap",root/"proposal"
     surface.write(src,g)
     main([str(src),"--plan"])
-    main([str(src),str(dst),"--volume",str(root/"ct.npy")])
+    main([str(src),str(dst),"--strict","--volume",str(root/"ct.npy")])
     q = surface.read(dst)
     if not q.valid.all() or q.xyz[g.valid].tobytes()!=p[g.valid].tobytes():
         raise AssertionError("Expected exactly the artificial hole to change")

@@ -12,7 +12,7 @@ from scipy import ndimage as ndi
 
 from .geometry import interpolate, normal_field, sample, spacing
 from .plate import stencil
-from .registration import registration, refinement, settings
+from .registration import MAX_ACTIVE, MAX_WINDOW, registration, refinement, settings
 from .redistribute import distribute
 
 
@@ -22,6 +22,7 @@ class Estimate:
     metrics: dict
     flags: list[str]
     suspect: np.ndarray | None = None
+    support: np.ndarray | None = None
 
 
 def _edge_lengths(p, missing):
@@ -47,7 +48,8 @@ def _checks(p, m, step):
 
 
 HARD = frozenset({"short-volume", "degenerate", "oversize", "distortion", "narrow-rim",
-                  "severe-irregularity", "outside-crop"})
+                  "severe-irregularity", "outside-crop", "crosses-winding", "turns-back",
+                  "unsound"})
 
 
 def interior(m):
@@ -85,14 +87,15 @@ def caution(metrics,flags):
     if metrics.get("disagree95",0.)>3.:
         flags.append("disagreement")
     dark=metrics.get("dark",0.)
-    if dark>.44 or dark>max(.20,metrics.get("rim_dark",0.)+.16):
+    # A surface traced along the face of a sheet is dark all over. Only a gap darker than its rim is news.
+    if dark>max(.20,metrics.get("rim_dark",0.)+.16):
         flags.append("dark")
     return flags
 
 
-def inspect_layer(profiles,m,metrics,flags):
+def inspect_layer(profiles,m,metrics,flags,ignore=None):
     """Compare central CT with the material six voxels on either side. Central point at index 6."""
-    visible=interior(m)
+    visible=interior(m if ignore is None else m|ignore)
     mid=profiles[...,6]
     strength=mid-.5*(profiles[...,0]+profiles[...,-1])
     spread=float(np.median(np.std(profiles[visible],axis=-1)))
@@ -110,7 +113,24 @@ def inspect_layer(profiles,m,metrics,flags):
     return m & ((mid<max(35.,.5*centre)) | (strength<-max(12.,spread)))
 
 
-def finish(damaged,origin,x,m,diag,flags,profile):
+def agreement(stack,observed,step):
+    """How much the CT across each point looks like the CT across the traced rim, 0 to 1.
+
+    Correlation of a 17-voxel profile with the rim's average, best of five
+    offsets, averaged over about 32 voxels of surface.
+    """
+    values=ndi.gaussian_filter(stack.astype(float),(1.,1.,0.))
+    rim=values[observed].mean(0)[4:21]
+    rim=rim-rim.mean()
+    best=np.full(stack.shape[:2],-1.)
+    for offset in range(-2,3):
+        x=values[...,4+offset:21+offset]
+        x=x-x.mean(-1,keepdims=True)
+        best=np.maximum(best,(x*rim).sum(-1)/np.sqrt((x*x).sum(-1)*(rim*rim).sum()+17*25.))
+    return ndi.gaussian_filter(best,32./step)
+
+
+def finish(damaged,origin,x,m,diag,flags,profile,ignore=None):
     result=damaged.copy()
     result[m]=x[m]+origin
     if not np.isfinite(result).all() or (result<0).any():
@@ -120,16 +140,17 @@ def finish(damaged,origin,x,m,diag,flags,profile):
         caution(diag,flags)
         suspect=m.copy()
     else:
-        suspect=inspect_layer(profile,m,diag,flags)
+        suspect=inspect_layer(profile,m,diag,flags,ignore)
     diag["suspect"]=int(suspect.sum())
     return Estimate(result,diag,flags,suspect)
 
 
-def estimate(damaged, ct, origin_xyz):
+def estimate(damaged, ct, origin_xyz, ignore=None):
     """Propose replacement XYZ for one interior gap. Never move any other point.
 
     Input XYZ is float32, holes are (-1,-1,-1), CT is native uint8 ZYX.
-    The caller decides whether to accept flagged proposals.
+    The caller decides whether to accept flagged proposals. Nodes in `ignore`
+    hold stand-in geometry for other gaps. They stay fixed and give no evidence.
     """
     if damaged.dtype != np.float32 or damaged.ndim != 3 or damaged.shape[2] != 3:
         raise ValueError("Require float32 XYZ grid")
@@ -145,16 +166,17 @@ def estimate(damaged, ct, origin_xyz):
     origin = np.asarray(origin_xyz, dtype=np.float64)
     if origin.shape != (3,) or not np.isfinite(origin).all():
         raise ValueError("Invalid volume origin")
-    step = spacing(damaged, ~m)
+    step = spacing(damaged, ~m if ignore is None else ~(m|ignore))
     if not np.isfinite(step) or step < .5 or step > 24:
         raise ValueError("Unsupported lattice spacing")
-    factor=refinement(step)
-    if damaged.shape[0]*damaged.shape[1]*factor**2>100_000 or m.sum()>22_000:
+    factor=refinement(step,int(m.sum()))
+    if damaged.shape[0]*damaged.shape[1]*factor**2>MAX_WINDOW or m.sum()*factor**2>MAX_ACTIVE:
         raise ValueError("Local repair window too large")
     base=interpolate(damaged-origin,m)
     cfg=settings(step,int(m.sum()))
-    diag=dict(step=step,factor=factor,rim_bend=rim_bend(base,m),mode="local")
-    x,flags=registration(ct,base,m,factor,diag,cfg)
+    diag=dict(step=step,factor=factor,mode="local",
+              rim_bend=rim_bend(base,m if ignore is None else m|ignore))
+    x,flags=registration(ct,base,m,factor,diag,cfg,ignore)
     if flags:
         return finish(damaged,origin,base,m,diag,flags,None)
     # Smooth geometry can be more reliable than contrast on faint, tightly packed layers.
@@ -164,7 +186,7 @@ def estimate(damaged, ct, origin_xyz):
         x=base+trust*(x-base)
     # Deliberately withhold the rim-matching term from a second solve.
     alternative=replace(cfg,attraction=0.,gain=1.,bending=cfg.bending*2.,attenuation=.15)
-    other,problems=registration(ct,base,m,factor,{},alternative)
+    other,problems=registration(ct,base,m,factor,{},alternative,ignore)
     if problems:
         flags.append("no-crosscheck")
     delta=np.linalg.norm(other-x,axis=-1)
@@ -175,8 +197,10 @@ def estimate(damaged, ct, origin_xyz):
     if np.any(room<6*np.abs(n)):
         flags.append("outside-crop")
         return finish(damaged,origin,x,m,diag,flags,None)
-    stack=sample(ct,x[...,None,:]+n[...,None,:]*np.arange(-6,7)[:,None])
-    out=finish(damaged,origin,x,m,diag,flags,stack)
+    wide=sample(ct,x[...,None,:]+n[...,None,:]*np.arange(-12,13)[:,None])
+    stack=wide[...,6:19]
+    out=finish(damaged,origin,x,m,diag,flags,stack,ignore)
+    out.support=agreement(wide,~m if ignore is None else ~(m|ignore),step)
     out.suspect|=m&(delta>3)
     diag["suspect"]=int(out.suspect.sum())
     return out

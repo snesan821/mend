@@ -5,9 +5,11 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .geometry import interpolate
+from .volume import MAX_SCAN, READING
 
 BLOCK = 16
 RADIUS = 104
+MAX_TILES = (MAX_SCAN-READING)//BLOCK**3     # the whole box is held in memory
 
 
 def layout(damaged, *, xy=False):
@@ -22,7 +24,7 @@ def layout(damaged, *, xy=False):
     lo = np.floor((anchors.min(0)-RADIUS)/BLOCK).astype(int)
     hi = np.ceil((anchors.max(0)+RADIUS+1)/BLOCK).astype(int)
     shape = tuple((hi-lo)[::-1])
-    if max(shape) > 144 or np.prod(shape) > 720_000:
+    if max(shape) > 144 or np.prod(shape) > MAX_TILES:
         raise ValueError("Band exceeds memory budget")
     # A 16³ block that intersects any radius-R sphere is at most half
     # the block diagonal farther from the corresponding node at its center.

@@ -22,6 +22,9 @@ class Capture:
     def __getattr__(self, key):
         return getattr(self.source, key)
 
+    def read_blocks(self, lo, hi, keys):
+        raise ValueError("The scan box is too large for --sections")
+
     def read(self, lo, hi):
         if self.box is not None:
             raise ValueError("Choose one local gap for sections")

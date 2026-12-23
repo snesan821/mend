@@ -23,7 +23,16 @@ def spacing(mesh, observed):
         a=np.moveaxis(mesh,axis,0)
         ok=np.moveaxis(observed,axis,0)
         sizes.append(np.linalg.norm(np.diff(a,axis=0)[ok[1:]&ok[:-1]],axis=-1))
-    return float(np.median(np.concatenate(sizes)))
+    sizes=np.concatenate(sizes)
+    return float(np.median(sizes)) if len(sizes) else float("nan")
+
+
+def usable_spacing(mesh, observed):
+    """The grid spacing, or one clear line when there is none."""
+    step=spacing(mesh,observed)
+    if not (np.isfinite(step) and step>0):
+        raise ValueError("No usable grid. Neighboring points are missing or lie at the same place")
+    return step
 
 
 def laplacian(shape):
@@ -45,6 +54,8 @@ def interpolate(mesh, missing, tension=0.0):
 
 def sample(ct, xyz):
     """Trilinear sample of local positions. Caller supplies finite positions."""
+    if hasattr(ct,"sample"):
+        return ct.sample(xyz)      # recto.volume.Blocks
     return ndi.map_coordinates(ct,np.moveaxis(xyz,-1,0)[::-1],
                                output=np.float32,order=1,mode="nearest")
 
@@ -59,3 +70,21 @@ def upsample(image, step, order=3):
     if image.ndim==2:
         return interp(image)
     return np.stack([interp(a) for a in np.moveaxis(image,-1,0)],axis=-1)
+
+
+def bridge(mesh, missing):
+    """Harmonic values at missing nodes, with free outer boundaries.
+
+    Used only as stand-in geometry for other gaps in a repair window. The
+    values never count as observations and are never written.
+    """
+    h,w=missing.shape
+    index=np.arange(h*w).reshape(h,w)
+    a=np.concatenate([index[:-1].ravel(),index[:,:-1].ravel()])
+    b=np.concatenate([index[1:].ravel(),index[:,1:].ravel()])
+    links=sparse.coo_matrix((np.ones(2*len(a)),(np.r_[a,b],np.r_[b,a])),shape=(h*w,h*w)).tocsr()
+    L=sparse.diags(np.asarray(links.sum(1)).ravel(),format="csr")-links
+    m=missing.ravel()
+    out=mesh.astype(np.float64)
+    out[missing]=splu(L[m][:,m].tocsc()).solve(-(L[m][:,~m] @ mesh[~missing].astype(np.float64)))
+    return out

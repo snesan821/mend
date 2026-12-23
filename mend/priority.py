@@ -21,6 +21,14 @@ class Scheduled:
         return self.volume.consumed
 
     def read(self, lo, hi):
+        self._gate(lo, hi)
+        return self.volume.read(lo, hi)
+
+    def read_blocks(self, lo, hi, keys):
+        self._gate(lo, hi)
+        return self.volume.read_blocks(lo, hi, keys)
+
+    def _gate(self, lo, hi):
         row = self.pending[self.done]
         self.done += 1
         if row["lo_xyz"] != lo.tolist() or row["hi_xyz"] != hi.tolist():
@@ -29,10 +37,11 @@ class Scheduled:
             if cost(row, self.description):
                 raise ValueError("Skipped by area schedule")
             # Report the original reason for protected and out-of-extent boxes.
+            if "blocks" in row:
+                lo, hi = row["near_lo_xyz"], row["near_hi_xyz"]
             if any(a < 0 or a >= b or b > n for a, b, n in zip(lo, hi, self.description["shape_zyx"][::-1])):
                 raise ValueError("CT box outside array")
             raise ValueError("Storage chunk intersects reserved z")
-        return self.volume.read(lo, hi)
 
 
 def prioritize(source, volume, *, locations=(), allow_masked=False, **settings):

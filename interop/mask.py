@@ -11,13 +11,12 @@ from pathlib import Path
 import uuid
 
 import numpy as np
-import tifffile
 
-from recto.surface import Surface, digest, read, write
+from recto.surface import Surface, _image, digest, read, write
 
 
 def _overlay(root, name, expected, shape):
-    plane = tifffile.imread(root/(name+".tif"), maxworkers=1)
+    plane = _image(root/(name+".tif"))
     if plane.shape != shape or plane.dtype != np.uint8 or not np.isin(plane, (0,255)).all():
         raise ValueError(f"Invalid {name} map")
     flag = plane != 0
@@ -31,11 +30,18 @@ def export(source, destination):
     if destination.exists() or source.resolve() in destination.resolve().parents:
         raise ValueError("Use a new output directory outside the source")
     grid = read(source)
-    report = json.loads((source/"repair.json").read_text())
-    if report.get("format") != "recto-1" or "portable_export" in report:
+    try:
+        report = json.loads((source/"repair.json").read_bytes().decode("utf-8"))
+    except ValueError:
+        raise ValueError("repair.json is damaged: not valid JSON") from None
+    if not isinstance(report, dict) or report.get("format") != "recto-1" or "portable_export" in report:
         raise ValueError("Expected the original output")
     if not (source/"mask.tif").is_file():
         raise ValueError("Original proposal mask is missing")
+    absent = [k for k in ("input","output_uuid","xyz_sha256","valid_sha256","changed_sha256",
+                          "suspect_sha256","suspect_count","written") if k not in report]
+    if absent or not isinstance(report["input"],dict) or "uuid" not in report["input"]:
+        raise ValueError("repair.json is incomplete. Fill the segment again with this version of Mend")
     valid = grid.valid
     if np.any(grid.xyz[...,2][valid] <= 0):
         raise ValueError("Older readers cannot preserve visible points at Z=0")
@@ -54,7 +60,7 @@ def export(source, destination):
                   rule="mask.tif = 255 only at enabled, present XYZ with positive Z",
                   enabled_sha256=digest(valid))
     report["portable_export"] = record
-    out = Surface(grid.xyz,valid,grid.scale_xy,grid.uuid)
+    out = Surface(grid.xyz,valid,grid.scale_xy,grid.uuid,grid.excluded)
     write(destination,out,change=changed,report=report,suspect=suspect)
     return record["disabled_unresolved"]
 

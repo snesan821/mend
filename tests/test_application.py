@@ -47,7 +47,7 @@ class TestApplication(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as stream:
             self.assertEqual(main([str(src),"--plan","--at","7","6"]),0)
             self.assertEqual(json.loads(stream.getvalue())["missing"],16)
-            self.assertEqual(main([str(src),str(dest),"--volume",str(self.path),"--at","7","6"]),0)
+            self.assertEqual(main([str(src),str(dest),"--strict","--volume",str(self.path),"--at","7","6"]),0)
         g=read(src)
         out=read(dest)
         self.assertTrue(out.enabled.all())
@@ -83,8 +83,10 @@ class TestApplication(unittest.TestCase):
         g.xyz[0,0]=-1
         g.xyz[2,3]=-1
         g.xyz[9,11]=-1
-        self.assertEqual([row["skip"] for _,row in plan(g)],
-                         ["edge","narrow-rim","other-gap-in-rim","other-gap-in-rim",""])
+        # The two gaps closer together than one rim are solved as one.
+        rows=[row for _,row in plan(g)]
+        self.assertEqual([row["skip"] for row in rows],["edge","narrow-rim","other-gap-in-rim",""])
+        self.assertEqual(rows[2]["joined"],[3,4])
         g=plane()
         g.scale_xy=[.1,.1]
         self.assertEqual({row["skip"] for _,row in plan(g)},{"scale-mismatch"})

@@ -167,6 +167,9 @@ def targets():
         "PHerc1667-20260323082859": dict(
             url=HOST + "PHerc1667/volumes/20260323082859-1.129um-0.2m-59keV-masked.zarr/0",
             shape_zyx=[42209, 22122, 20276], pixel_um=1.129, exclude_z=None),
+        "PHercParis4-20260411134726": dict(
+            url=HOST + "PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr/0",
+            shape_zyx=[75784, 32693, 32693], pixel_um=2.4, exclude_z=None),
     }
 
 

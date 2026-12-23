@@ -6,7 +6,7 @@ import struct
 
 import numpy as np
 
-from recto.volume import HOST, Volume
+from recto.volume import HOST, Volume, read_header
 from .targets import BLOSC_ZSTD, targets
 
 CHUNK_BYTES = 128**3
@@ -82,8 +82,17 @@ def verify_header(header, shape, compressed):
 
 class Scan(Volume):
     """Keep the common ROI, tile, whole-chunk budget and protected-Z checks."""
-    def __init__(self, scan, limit_mib=256):
-        self._configure(scan, targets()[scan], scan in BLOSC_ZSTD, limit_mib)
+    def __init__(self, scan, limit_mib=256, level=0):
+        entry = dict(targets()[scan])
+        if level:
+            # Each pyramid level halves the grid, rounding up. The header check confirms it.
+            f = 2**level
+            if not entry["url"].endswith("/0"):
+                raise ValueError("This scan has no level-zero address")
+            entry.update(url=entry["url"][:-1]+str(level), level=level, pixel_um=entry["pixel_um"]*f,
+                         shape_zyx=[-(-n//f) for n in entry["shape_zyx"]],
+                         exclude_z=None if entry["exclude_z"] is None else entry["exclude_z"]//f)
+        self._configure(scan, entry, scan in BLOSC_ZSTD, limit_mib)
 
     def _configure(self, scan, entry, compressed, limit_mib):
         self.consumed = 0
@@ -103,7 +112,4 @@ class Scan(Volume):
 
     def _connect(self):
         self.client = Client(self.compressed)
-        with self.client.get(self.url + "/.zarray", timeout=(10, 30)) as response:
-            if response.status_code != 200:
-                raise OSError(f"Array header returned HTTP {response.status_code}")
-            verify_header(response.json(), self.description["shape_zyx"], self.compressed)
+        verify_header(read_header(self.client, self.url), self.description["shape_zyx"], self.compressed)

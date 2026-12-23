@@ -52,7 +52,7 @@ class SectionChecks(unittest.TestCase):
             demo(folder)
             dest=folder/"test"
             args=[str(folder/"gap"),str(dest),"--volume",str(folder/"ct.npy")]
-            self.assertEqual(main([*args,"--at","12","19","--sections"]),0)
+            self.assertEqual(main([*args,"--strict","--at","12","19","--sections"]),0)
             prior=json.loads((folder/"proposal"/"repair.json").read_text())
             now=json.loads((dest/"repair.json").read_text())
             self.assertEqual(prior,now)
@@ -72,7 +72,7 @@ class SectionChecks(unittest.TestCase):
                 return old(volume,lo,hi)
             with patch.object(Volume,"read",count):
                 args=[str(root/"gap"),str(output),"--volume",str(root/"ct.npy"),
-                      "--at","12","19","--sections","--compare"]
+                      "--strict","--at","12","19","--sections","--compare"]
                 self.assertEqual(main(args),0)
             self.assertEqual(len(reads),1)
             self.assertEqual(json.loads((output/"repair.json").read_text()),

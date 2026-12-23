@@ -36,8 +36,22 @@ def settings(step, n):
     return WIDE if step >= 12. or step * math.sqrt(n) >= 165. else FINE
 
 
-def refinement(step):
-    return max(1, round(step/2.25))
+MAX_ACTIVE = 160_000    # unknowns in one height-field solve
+FINE_ACTIVE = 45_000    # above this, use a coarser internal grid when the input pitch allows it
+MAX_WINDOW = 400_000    # samples in the refined window, rim included
+COARSEST = 4.5          # voxels between internal samples
+
+
+def refinement(step, missing=0):
+    """Internal samples per grid step. Large gaps on fine grids need fewer.
+
+    Limits are on solver unknowns, not input points, so the same physical hole
+    is accepted at 4 and at 20 voxels per point.
+    """
+    factor = max(1, round(step/2.25))
+    while missing*factor**2 > FINE_ACTIVE and factor > 1 and step/(factor-1) <= COARSEST:
+        factor -= 1
+    return factor
 
 
 def profiles(raw, height, depth):
@@ -90,17 +104,17 @@ def slope_rhs(v, cfg):
     return cfg.gain * rhs
 
 
-def registration(ct, base, missing, factor, diag, cfg):
+def registration(ct, base, missing, factor, diag, cfg, ignore=None):
     """Find a scalar graph over a fixed reference surface with a clamped rim."""
     x = upsample(base, factor)
     active = upsample(missing.astype(float), factor, order=1) > 1e-8
-    if active.sum() > 45_000:
+    if active.sum() > MAX_ACTIVE:
         return base, ["oversize"]
     known = ~active
     known[[0,-1]] = False
     known[:,[0,-1]] = False
     original = np.zeros_like(known)
-    original[::factor,::factor] = True
+    original[::factor,::factor] = True if ignore is None else ~ignore
     known &= original
     if not known.any():
         return base, ["narrow-rim"]

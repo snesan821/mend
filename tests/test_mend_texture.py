@@ -126,7 +126,7 @@ class TextureCommand(unittest.TestCase):
             root = Path(tmp)/"demo"
             demo(root)
             first, second = root/"raw", root/"extra"
-            args = ["--volume", str(root/"ct.npy"), "--at", "12", "19", "--sections", "--compare"]
+            args = ["--strict", "--volume", str(root/"ct.npy"), "--at", "12", "19", "--sections", "--compare"]
             self.assertEqual(main([str(root/"gap"), str(first), *args]), 0)
             with patch.object(Volume, "read", autospec=True, side_effect=Volume.read) as read:
                 self.assertEqual(main([str(root/"gap"), str(second), *args, "--texture"]), 0)
@@ -147,6 +147,6 @@ class TextureCommand(unittest.TestCase):
             demo(root)
             output = root/"partial"
             with patch.object(texture, "compare", side_effect=ValueError("No support")), self.assertRaises(SystemExit):
-                main([str(root/"gap"), str(output), "--volume", str(root/"ct.npy"),
+                main([str(root/"gap"), str(output), "--strict", "--volume", str(root/"ct.npy"),
                       "--at", "12", "19", "--sections", "--compare", "--texture"])
             self.assertFalse(output.exists())

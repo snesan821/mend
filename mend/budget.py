@@ -12,7 +12,8 @@ def cost(row, entry):
         return 0
     if row["mode"] != "local":
         raise ValueError("Adaptive band reads need the default schedule")
-    low, high = row["lo_xyz"], row["hi_xyz"]
+    # A large box is read in blocks near the surface. Their extent counts, not the box.
+    low, high = (row["near_lo_xyz"], row["near_hi_xyz"]) if "blocks" in row else (row["lo_xyz"], row["hi_xyz"])
     shape = entry["shape_zyx"][::-1]
     if not len(low) == len(high) == len(shape) == 3:
         raise ValueError("Expected three scan dimensions")
@@ -21,6 +22,8 @@ def cost(row, entry):
     ceiling = entry["exclude_z"]
     if ceiling and (high[2] + 127) // 128 * 128 > ceiling:
         return 0
+    if "blocks" in row:
+        return row["blocks"]*CHUNK
     size = prod((b - 1) // 128 - a // 128 + 1 for a, b in zip(low, high)) * CHUNK
     if size != row["initial_remote_bytes"]:
         raise ValueError("Plan cost and chunk extents disagree")

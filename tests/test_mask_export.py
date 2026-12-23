@@ -33,7 +33,7 @@ class MaskTests(unittest.TestCase):
         path = self.root/"ct.npy"
         np.save(path,volume())
         with redirect_stdout(io.StringIO()):
-            main([str(src),str(self.proposal),"--at","6","5","--volume",str(path)])
+            main([str(src),str(self.proposal),"--strict","--at","6","5","--volume",str(path)])
 
     def test_validity_and_immutable_coordinates(self):
         self.prepare()
