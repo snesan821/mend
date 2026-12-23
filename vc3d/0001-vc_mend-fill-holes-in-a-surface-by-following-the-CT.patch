@@ -1,0 +1,3113 @@
+From df7d7c21150686065374b577cca007e2c38a8d02 Mon Sep 17 00:00:00 2001
+From: Sri Nesan <119277795+snesan821@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:20:31 -0700
+Subject: [PATCH 1/2] vc_mend: fill holes in a surface by following the CT
+
+A small library (vc_mending) and a command that fills a tifxyz or a stored
+surface. A hole starts as the smooth fill of its rim and is moved along its
+normals to follow the scan. Points that fail a check stay open, with the
+reason. The input is only read, and holes that the mask or growth_exclusions
+switch off stay open.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ volume-cartographer/apps/CMakeLists.txt       |   5 +-
+ volume-cartographer/apps/src/vc_mend.cpp      | 417 ++++++++++
+ volume-cartographer/core/CMakeLists.txt       |   3 +
+ .../core/include/vc/core/util/MendSurface.hpp |  74 ++
+ .../core/src/mend/MendNumerics.cpp            | 287 +++++++
+ .../core/src/mend/MendNumerics.hpp            | 177 +++++
+ .../core/src/mend/MendSolve.cpp               | 712 ++++++++++++++++++
+ .../core/src/mend/MendSolve.hpp               |  38 +
+ .../core/src/mend/MendSurface.cpp             | 582 ++++++++++++++
+ volume-cartographer/core/test/CMakeLists.txt  |   5 +-
+ .../core/test/test_mend_surface.cpp           | 262 +++++++
+ .../core/test/test_tool_store_modes.cpp       | 393 ++++++++++
+ 12 files changed, 2952 insertions(+), 3 deletions(-)
+ create mode 100644 volume-cartographer/apps/src/vc_mend.cpp
+ create mode 100644 volume-cartographer/core/include/vc/core/util/MendSurface.hpp
+ create mode 100644 volume-cartographer/core/src/mend/MendNumerics.cpp
+ create mode 100644 volume-cartographer/core/src/mend/MendNumerics.hpp
+ create mode 100644 volume-cartographer/core/src/mend/MendSolve.cpp
+ create mode 100644 volume-cartographer/core/src/mend/MendSolve.hpp
+ create mode 100644 volume-cartographer/core/src/mend/MendSurface.cpp
+ create mode 100644 volume-cartographer/core/test/test_mend_surface.cpp
+
+diff --git a/volume-cartographer/apps/CMakeLists.txt b/volume-cartographer/apps/CMakeLists.txt
+index 36f4734..8eb406d 100644
+--- a/volume-cartographer/apps/CMakeLists.txt
++++ b/volume-cartographer/apps/CMakeLists.txt
+@@ -65,6 +65,9 @@ target_link_libraries(vc_render_tifxyz vc_core Boost::program_options)
+ add_executable(vc_objrefine src/ObjAlphaCompRefinement.cpp)
+ target_link_libraries(vc_objrefine vc_core)
+ 
++add_executable(vc_mend src/vc_mend.cpp)
++target_link_libraries(vc_mend vc_core vc_mending Boost::program_options)
++
+ add_executable(vc_grow_seg_from_seed src/vc_grow_seg_from_seed.cpp)
+ target_link_libraries(vc_grow_seg_from_seed vc_core vc_tracer Boost::program_options)
+ 
+@@ -101,7 +104,7 @@ target_link_libraries(vc_thinning vc_core vc_reader::thinning)
+ # Stable compile-coverage entry point for CI. Keep every command-line
+ # executable here so the CLI shard cannot silently omit a newly added tool.
+ set(VC_CLI_TARGETS
+-    vc_render_tifxyz vc_objrefine vc_grow_seg_from_seed
++    vc_render_tifxyz vc_objrefine vc_mend vc_grow_seg_from_seed
+     vc_grow_seg_from_segments vc_tifxyz2obj vc_obj2tifxyz
+     vc_obj2tifxyz_legacy
+     vc_fiber_trace_metric vc_cache_root vc_fiber_bake_annotations vc_fiber_constraints
+diff --git a/volume-cartographer/apps/src/vc_mend.cpp b/volume-cartographer/apps/src/vc_mend.cpp
+new file mode 100644
+index 0000000..6a9d4ff
+--- /dev/null
++++ b/volume-cartographer/apps/src/vc_mend.cpp
+@@ -0,0 +1,417 @@
++// Fills enclosed holes in a surface by following the CT (vc/core/util/MendSurface.hpp).
++#include "vc/core/types/Volume.hpp"
++#include "vc/core/util/Logging.hpp"
++#include "vc/core/util/MendSurface.hpp"
++#include "vc/core/util/QuadSurface.hpp"
++#include "vc/core/util/StoreToolOptions.hpp"
++
++#include <vc_object_store/Uuid.hpp>
++#include <vc_reader/array.hpp>
++#include <vc_reader/cache.hpp>
++#include <vc_reader/publication.hpp>
++#include <vc_reader/zarr.hpp>
++
++#include <boost/program_options.hpp>
++#include <nlohmann/json.hpp>
++#include <opencv2/imgcodecs.hpp>
++
++#include <algorithm>
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++namespace po = boost::program_options;
++using vc::core::util::MendOptions;
++using vc::core::util::MendReport;
++using vc::core::util::mendPublicText;
++using vc::core::util::mendReadFailure;
++using vc::core::util::mendVolumeLabel;
++
++namespace {
++
++// ---- files -------------------------------------------------------------------------
++// Whether there is an entry of this name. A broken link counts.
++bool present(const fs::path& p) { return fs::symlink_status(p).type() != fs::file_type::not_found; }
++
++// The input folder is only ever read. The result is prepared in a folder of its own and
++// appears under its name complete, or not at all.
++
++// Creates `folder` and what is missing above it. At the end, those that are still empty go again.
++struct NewFolders {
++    std::vector<fs::path> made;  // the deepest first
++    explicit NewFolders(fs::path folder)
++    {
++        for (auto p = folder; !p.empty() && !present(p); p = p.parent_path()) made.push_back(p);
++    }
++    void create() const
++    {
++        if (!made.empty()) fs::create_directories(made.front());
++    }
++    NewFolders(const NewFolders&) = delete;
++    NewFolders& operator=(const NewFolders&) = delete;
++    ~NewFolders()
++    {
++        std::error_code ignored;
++        for (const auto& p : made) fs::remove(p, ignored);  // refuses a folder with anything in it
++    }
++};
++
++struct Scratch {
++    NewFolders parents;
++    fs::path dir;
++    explicit Scratch(const fs::path& parent) : parents(parent), dir(parent / (".vc_mend_" + vc::objects::util::newUuid()))
++    {
++        parents.create();
++        if (!fs::create_directory(dir)) throw std::runtime_error("cannot create a working folder next to the output");
++    }
++    Scratch(const Scratch&) = delete;
++    Scratch& operator=(const Scratch&) = delete;
++    ~Scratch() { std::error_code ignored; fs::remove_all(dir, ignored); }
++};
++
++// Whether `p`, or a folder above it, is `folder`: also through links and mounts.
++bool inside(fs::path p, const fs::path& folder)
++{
++    std::error_code ec;
++    for (;; p = p.parent_path()) {
++        if (fs::exists(p, ec) && fs::equivalent(p, folder, ec)) return true;
++        if (p == p.parent_path()) return false;
++    }
++}
++
++// Absolute, with links resolved as far as the path exists, and without a trailing slash.
++fs::path resolved(const fs::path& p)
++{
++    const auto full = fs::weakly_canonical(fs::absolute(p));
++    return full.has_filename() ? full : full.parent_path();
++}
++
++// The new folder a result may be written to.
++fs::path destination(const std::string& output, const fs::path& input, const std::string& volume)
++{
++    fs::path given = fs::absolute(output);
++    if (!given.has_filename()) given = given.parent_path();
++    if (output.empty() || present(given)) throw std::runtime_error("--output must name a new folder; it already exists");
++    const auto target = resolved(given);
++    if (inside(target, input)) throw std::runtime_error("--output must lie outside the input folder");
++    if (!vcr::zarr::isRemote(volume) && inside(target, volume)) throw std::runtime_error("--output must lie outside the volume");
++    return target;
++}
++
++// The report is a new file in the output folder, never a path of its own.
++std::string reportName(const std::string& name)
++{
++    std::string lower = name;
++    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
++    if (name.find_first_of("/\\:") != std::string::npos || !lower.ends_with(".json") || lower == ".json" || lower == "meta.json")
++        throw std::runtime_error("--report takes a file name ending in .json, such as holes.json; the file is written into the output folder");
++    return name;
++}
++
++std::unique_ptr<QuadSurface> readInput(const fs::path& input, const fs::path& scratchParent)
++{
++    if (!fs::is_directory(input)) throw std::runtime_error("--input is not a folder");
++    auto finished = [&] {
++        if (present(input / ".vc-save-rollback"))
++            throw std::runtime_error("the input has an unfinished save (.vc-save-rollback). Open it in VC3D once to repair it, then run again. Nothing was changed");
++    };
++    finished();
++    // Loading a tifxyz folder may repair it in place, so only a copy is ever loaded.
++    const Scratch scratch(scratchParent);
++    const auto copy = scratch.dir / input.filename();
++    fs::create_directory(copy);
++    std::vector<std::pair<fs::path, fs::file_time_type>> read;
++    const std::pair<const char*, bool> files[]{{"meta.json", true}, {"x.tif", true}, {"y.tif", true}, {"z.tif", true}, {"mask.tif", false}, {"growth_exclusions.tif", false}};
++    for (const auto& [name, required] : files) {
++        const auto from = input / name;
++        if (!fs::exists(from)) {
++            if (present(from)) throw std::runtime_error(std::string(name) + " is a broken link in the input");
++            if (required) throw std::runtime_error(std::string(name) + " is missing in the input");
++            continue;
++        }
++        read.emplace_back(from, fs::last_write_time(from));
++        std::ifstream in(from, std::ios::binary);
++        std::ofstream out(copy / name, std::ios::binary);
++        if (fs::file_size(from) > 0) out << in.rdbuf();
++        out.close();
++        if (!in || !out || fs::file_size(copy / name) != fs::file_size(from)) throw std::runtime_error("cannot read " + std::string(name));
++    }
++    finished();
++    for (const auto& [from, time] : read)
++        if (fs::last_write_time(from) != time) throw std::runtime_error("the input changed while it was read; run again");
++    auto surface = load_quad_from_tifxyz(copy);
++    // Channels load on first use; these two have to be read before the copy goes.
++    for (const char* name : {"mask", "growth_exclusions"}) (void)surface->channel(name, SURF_CHANNEL_NORESIZE);
++    return surface;
++}
++
++// ---- switched-off points -----------------------------------------------------------
++
++struct SwitchedOff {
++    cv::Mat_<uchar> cells;  // never filled
++    int byMask = 0;         // of those, how many --fill-masked would release
++};
++
++// A marker in growth_exclusions or a black mask each keep a point open. A mask alone does not
++// say why a point is black (growing a surface further also leaves its holes black), so
++// `fillMasked` releases black points that have no stored position and no marker.
++SwitchedOff switchedOff(QuadSurface& surface, bool fillMasked)
++{
++    const auto names = surface.channelNames();
++    const auto listed = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
++    const auto mask = surface.vertexMask();
++    const cv::Mat marker = surface.channel("growth_exclusions", SURF_CHANNEL_NORESIZE);
++    if ((listed("mask") && mask.empty()) || (listed("growth_exclusions") && marker.empty()))
++        throw std::runtime_error("cannot read the surface's mask or growth_exclusions, so it is unknown which holes are switched off");
++    if (mask.empty() && marker.empty()) return {};
++    const auto points = surface.pointsForStorage();
++    if (!marker.empty() && (marker.size() != points.size() || marker.type() != CV_8UC1))
++        throw std::runtime_error("growth_exclusions must be an 8-bit channel at the surface grid resolution");
++    SwitchedOff out{cv::Mat_<uchar>(points.size(), uchar(0))};
++    for (int r = 0; r < points.rows; ++r)
++        for (int c = 0; c < points.cols; ++c) {
++            const bool marked = !marker.empty() && marker.at<uchar>(r, c) != 0;
++            const bool black = !mask.empty() && mask(r, c) == 0;
++            const bool hidden = black && vc::geometry::validSurfacePoint(points(r, c));
++            const bool onlyBlack = black && !marked && !hidden;
++            out.cells(r, c) = marked || hidden || (onlyBlack && !fillMasked);
++            out.byMask += onlyBlack && !fillMasked;
++        }
++    return out;
++}
++
++// A reason for the report and the screen: no secrets of an address and no folders above the volume.
++std::string publicReason(std::string text, const std::string& location)
++{
++    if (!vcr::zarr::isRemote(location))
++        for (const auto& path : {resolved(location), fs::path(location)})
++            if (const auto above = path.parent_path().string() + "/"; above.size() > 1)
++                for (std::size_t i = 0; (i = text.find(above, i)) != std::string::npos;) text.erase(i, above.size());
++    return mendPublicText(std::move(text), location);
++}
++
++// Runs `read`, which reads `what` of the volume. Errors and log lines of the reader hold the full
++// address and what the server answered, so for a remote volume neither gets out of here.
++template <typename Read>
++auto reading(const std::string& what, const std::string& location, const Read& read)
++{
++    if (!vcr::zarr::isRemote(location)) return read();
++    struct Quiet {
++        Quiet() { SetLogLevel("off"); }
++        ~Quiet() { SetLogLevel("info"); }
++    } const quiet;
++    try {
++        return read();
++    } catch (const std::bad_alloc&) {
++        throw;
++    } catch (const std::exception& e) {
++        throw std::runtime_error("cannot read " + what + mendReadFailure(e.what(), location));
++    }
++}
++
++// ---- pyramid -----------------------------------------------------------------------
++
++// The stored level whose voxels are nearest 8 um, the size the method was tuned at.
++int nearestLevel(const Volume& volume)
++{
++    const double um = volume.voxelSize();
++    if (!(um > 0)) return 0;
++    const auto levels = vcr::zarr::pyramidLevels(volume.sourceLocation(), volume.uncachedSourceOpenOptions());
++    const vcr::zarr::PyramidLevelInfo* working = nullptr;
++    for (const auto& l : levels)
++        if (l.level == volume.baseScaleLevel()) working = &l;
++    if (!working) return 0;
++    int best = 0;
++    double least = std::numeric_limits<double>::infinity();
++    for (const auto& l : levels) {
++        if (l.level < volume.baseScaleLevel()) continue;
++        double scale = 1;
++        for (std::size_t a = 0; a < 3; ++a) scale *= l.placement.scale[a] / working->placement.scale[a];
++        const double off = std::abs(std::log2(um * std::cbrt(scale) / 8));
++        if (off < least) { least = off; best = l.level - volume.baseScaleLevel(); }
++    }
++    return best;
++}
++
++// What a filled surface takes over from the metadata of its input: fields with a known name that
++// hold nothing but numbers. Everything else can carry addresses, folders or commands, or describes
++// the surface before it was filled. Format, scale, bounds and a new ID are written on saving.
++nlohmann::json inherited(const nlohmann::json& meta)
++{
++    const auto numbers = [](const auto& self, const nlohmann::json& v) -> bool {
++        return v.is_number() || (v.is_array() && std::all_of(v.begin(), v.end(), [&](const auto& x) { return self(self, x); }));
++    };
++    auto out = nlohmann::json::object();
++    if (meta.is_object())
++        for (const char* name : {"components", "grid_offset"})
++            if (const auto field = meta.find(name); field != meta.end() && numbers(numbers, *field)) out[name] = *field;
++    return out;
++}
++
++nlohmann::json summary(const MendReport& report, const Volume& volume, const std::string& location, int level)
++{
++    nlohmann::json gaps = nlohmann::json::array();
++    int missing = 0;
++    for (const auto& g : report.gaps) {
++        missing += g.missing;
++        gaps.push_back({{"row", g.box.y}, {"column", g.box.x}, {"rows", g.box.height}, {"columns", g.box.width}, {"missing", g.missing},
++                        {"filled", g.filled}, {"left_open", g.leftOpen}, {"skipped", g.skipped}, {"notes", g.notes}});
++    }
++    return {{"tool", "vc_mend"}, {"volume", mendVolumeLabel(location)}, {"working_level", volume.baseScaleLevel()}, {"level", level},
++            {"missing_points", missing}, {"filled_points", report.points}, {"left_open_points", missing - report.points},
++            {"replaced_rim_points", report.replaced}, {"windings_checked", report.windingsChecked}, {"gaps", gaps}};
++}
++
++}  // namespace
++
++int main(int argc, char* argv[])
++{
++    po::options_description desc("vc_mend: fill holes in a surface by following the CT");
++    desc.add_options()("help,h", "Show this help")("volume,v", po::value<std::string>()->required(), "OME-Zarr volume, a path or a URL")(
++        "input,i", po::value<std::string>(), "tifxyz directory to fill (without --store); it is only read")(
++        "output,o", po::value<std::string>(), "New tifxyz directory (without --store)")(
++        "level", po::value<int>()->default_value(-1), "Pyramid level to follow; -1 picks the stored one nearest 8 um per voxel")(
++        "at", po::value<std::vector<int>>()->multitoken(), "ROW COLUMN inside a hole to fill; repeat the pair for more. Default: every hole")(
++        "min-points", po::value<int>()->default_value(1), "Leave holes with fewer missing points open")(
++        "keep-rim", po::bool_switch(), "Never replace folded or stretched points at a hole's rim")(
++        "certain-only", po::bool_switch(), "Fill only holes without any warning")(
++        "fill-masked", po::bool_switch(), "Also fill holes that are black in the surface's mask. Cells in growth_exclusions always stay open")(
++        "report", po::value<std::string>()->default_value("mend.json"), "Name of the report on every hole, written into the output directory");
++    StoreToolOptions::add(desc, "Object store holding the surface; --surface is filled into a new surface named --name",
++                          {.surfaces = true, .creates = true, .named = true});
++    std::string location;
++    try {
++        po::variables_map vm;
++        po::store(po::parse_command_line(argc, argv, desc), vm);
++        if (vm.count("help")) {
++            std::cout << desc << std::endl;
++            return EXIT_SUCCESS;
++        }
++        po::notify(vm);
++        const auto stored = StoreToolOptions::from(vm);
++        if (stored ? stored->surfaces.size() != 1 || !stored->name || vm.count("input") || vm.count("output")
++                   : !vm.count("input") || !vm.count("output")) {
++            std::cerr << "Give --input and --output, or --store with one --surface and a --name for the result" << std::endl;
++            return EXIT_FAILURE;
++        }
++        if (stored && !vm["report"].defaulted()) throw std::runtime_error("--report is for tifxyz folders; a stored surface keeps its report in the store");
++        location = vm["volume"].as<std::string>();
++        const auto reportFile = reportName(vm["report"].as<std::string>());
++        fs::path input, output;
++        if (!stored) {
++            input = resolved(vm["input"].as<std::string>());
++            output = destination(vm["output"].as<std::string>(), input, location);
++        }
++        MendOptions options;
++        options.trimRim = !vm["keep-rim"].as<bool>();
++        options.fillUncertain = !vm["certain-only"].as<bool>();
++        options.minPoints = vm["min-points"].as<int>();
++        if (vm.count("at")) {
++            const auto v = vm["at"].as<std::vector<int>>();
++            if (v.size() % 2) throw std::runtime_error("--at needs pairs of ROW COLUMN");
++            for (std::size_t i = 0; i < v.size(); i += 2) options.at.push_back({v[i + 1], v[i]});
++        }
++
++        std::optional<StoreSurfaces> store;
++        std::unique_ptr<QuadSurface> surface;
++        if (stored) {
++            store.emplace(stored->store, "vc_mend");
++            surface = store->load(stored->surfaces.front(), true, stored->volume);
++        } else {
++            surface = readInput(input, output.parent_path());
++        }
++        const auto off = switchedOff(*surface, vm["fill-masked"].as<bool>());
++
++        const auto volume = reading("", location, [&] { return Volume::Open(location); });
++        const bool choose = vm["level"].as<int>() < 0;
++        const int level = choose ? reading("the levels of ", location, [&] { return nearestLevel(*volume); }) : vm["level"].as<int>();
++        if (choose && vcr::zarr::isRemote(location) && !(volume->voxelSize() > 0))
++            std::cerr << "vc_mend: no voxel size could be read for the volume, so level 0 is used; --level N chooses another" << std::endl;
++        // Surface coordinates are voxels of the volume's working level.
++        const auto open = [&](int n) { return reading("level " + std::to_string(n) + " of ", location, [&] { return volume->openLevel(n); }); };
++        auto opened = open(level);
++        const auto base = level == 0 ? opened.placement : open(0).placement;
++        if (opened.meta.shape.size() != 3 || opened.meta.type.kind != 'u' || opened.meta.type.itemsize != 1)
++            throw std::runtime_error("vc_mend reads 8-bit volumes");
++        const std::array<std::int64_t, 3> shape{opened.meta.shape[2], opened.meta.shape[1], opened.meta.shape[0]};
++        auto readCt = [&](const std::array<std::int64_t, 3>& lo, const std::array<std::int64_t, 3>& size, std::uint8_t* out) {
++            reading("", location, [&] {
++                opened.array->read_many({{lo[2], lo[1], lo[0]}}, {{size[2], size[1], size[0]}}, {out}, vcr::Array::Bounds::Strict);
++            });
++        };
++
++        const cv::Mat_<cv::Vec3f> original = surface->rawPoints().clone();
++        // Work in the voxels of the chosen level, and convert only new points back.
++        cv::Mat_<cv::Vec3f> points = original.clone();
++        auto finite = [](const cv::Vec3f& p) { return p[0] != -1.f && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]); };
++        const auto map = opened.placement.indexMapFrom(base);
++        for (auto& p : points) {
++            if (!finite(p)) { p = {-1, -1, -1}; continue; }
++            for (int a = 0; a < 3; ++a) p[a] = std::max(0.f, float(map.scale[std::size_t(2 - a)] * p[a] + map.offset[std::size_t(2 - a)]));
++        }
++        MendReport report = vc::core::util::mendSurface(points, shape, readCt, options, off.cells);
++        // A failed read of a local volume can name its folder.
++        for (auto& g : report.gaps) g.skipped = publicReason(g.skipped, location);
++        cv::Mat_<cv::Vec3f> result = original.clone();
++        for (int r = 0; r < result.rows; ++r)
++            for (int c = 0; c < result.cols; ++c)
++                if (report.filled(r, c))
++                    for (int a = 0; a < 3; ++a)
++                        result(r, c)[a] = float((points(r, c)[a] - map.offset[std::size_t(2 - a)]) / map.scale[std::size_t(2 - a)]);
++
++        int filled = 0;
++        for (const auto& g : report.gaps) {
++            filled += g.filled > 0;
++            std::cout << "hole at row " << g.box.y << " column " << g.box.x << ": " << g.missing << " missing, " << g.filled << " filled, " << g.leftOpen
++                      << " left open";
++            if (!g.skipped.empty()) std::cout << ", not filled: " << g.skipped;
++            for (const auto& n : g.notes) std::cout << "; " << n;
++            std::cout << "\n";
++        }
++        if (off.byMask)
++            std::cout << "holes that are black in the surface's mask stay open; --fill-masked fills them too\n";
++        std::cout << "filled " << report.points << " points in " << filled << " of " << report.gaps.size() << " holes, level " << level << std::endl;
++        if (!report.points) {
++            std::cerr << "Nothing was filled; no surface and no report were written" << std::endl;
++            return 2;
++        }
++        const auto info = summary(report, *volume, location, level);
++
++        QuadSurface out(result, surface->scale());
++        out.meta = inherited(surface->meta);
++        // What was switched off stays so; filled points are visible.
++        out.maskedVertices = surface->maskedVertices;
++        if (const cv::Mat marker = surface->channel("growth_exclusions", SURF_CHANNEL_NORESIZE); !marker.empty())
++            out.setChannel("growth_exclusions", marker);
++        if (cv::Mat_<uchar> mask = surface->vertexMask().clone(); !mask.empty()) {
++            mask.setTo(255, report.filled);
++            out.setChannel("mask", mask);
++        }
++        // Not the volume's ID: for an address that includes its query.
++        out.meta["mend"] = {{"volume", info["volume"]}, {"level", level}, {"filled_points", report.points}, {"replaced_rim_points", report.replaced}};
++        out.setChannel("mend_filled", report.filled);
++        out.setChannel("mend_review", report.review);
++        if (stored) {
++            const auto uuid = store->create(out, *stored->name, info, {surface->id}, stored->tags);
++            store->objects().finish();
++            std::cout << "surface_uuid: " << uuid << std::endl;
++        } else {
++            const Scratch scratch(output.parent_path());
++            const auto ready = scratch.dir / output.filename();
++            out.id = output.filename().string();
++            out.saveAsNew(ready);
++            vcr::zarr::atomicWrite(ready / reportFile, info.dump(2) + "\n");
++            vcr::files::publishPath(ready, output, false);  // fails if the name was taken meanwhile
++        }
++        return EXIT_SUCCESS;
++    } catch (const std::exception& e) {
++        std::cerr << "vc_mend: " << mendPublicText(e.what(), location) << std::endl;
++        return EXIT_FAILURE;
++    }
++}
+diff --git a/volume-cartographer/core/CMakeLists.txt b/volume-cartographer/core/CMakeLists.txt
+index 6181870..3cb3558 100644
+--- a/volume-cartographer/core/CMakeLists.txt
++++ b/volume-cartographer/core/CMakeLists.txt
+@@ -129,6 +129,9 @@ endif()
+ add_library(vc_inpaint src/InpaintSurface.cpp)
+ target_link_libraries(vc_inpaint PUBLIC vc_core PRIVATE Ceres::ceres)
+ 
++add_library(vc_mending src/mend/MendNumerics.cpp src/mend/MendSolve.cpp src/mend/MendSurface.cpp)
++target_link_libraries(vc_mending PUBLIC vc_core PRIVATE Eigen3::Eigen opencv_imgproc)
++
+ add_library(vc_lasagna
+     src/lasagna/ChannelSampler.cpp
+     src/lasagna/Catalog.cpp
+diff --git a/volume-cartographer/core/include/vc/core/util/MendSurface.hpp b/volume-cartographer/core/include/vc/core/util/MendSurface.hpp
+new file mode 100644
+index 0000000..021c1f2
+--- /dev/null
++++ b/volume-cartographer/core/include/vc/core/util/MendSurface.hpp
+@@ -0,0 +1,74 @@
++#pragma once
++
++#include <opencv2/core.hpp>
++
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace vc::core::util {
++
++// CT-guided filling of enclosed holes in a surface grid.
++//
++// A hole starts as the smooth fill of its rim and is then moved along its
++// normals so that neighbouring points agree with each other, and with the rim,
++// in the CT. Three guards keep a bad fill out of the surface:
++//  - folded or stretched cells stay open;
++//  - a fill may not pass through the next winding of the same surface;
++//  - where the sheet bends back at the rim there is no direction to fill in,
++//    and those grid lines stay open.
++// Traced points never move, except that damaged points right at a hole's rim
++// may be replaced (trimRim); every one that no fill replaces is put back.
++
++struct MendOptions {
++    bool trimRim = true;        // replace folded or stretched points at a hole's rim
++    bool checkWindings = true;  // use the other windings of the surface as walls
++    bool fillUncertain = true;  // also fill holes with soft warnings; their weak points are marked for review
++    int minPoints = 1;          // holes with fewer points stay open
++    std::vector<cv::Point> at;  // (column, row) inside the holes to fill; empty: all
++};
++
++struct MendGap {
++    cv::Rect box;                    // in the grid
++    int missing = 0, filled = 0, leftOpen = 0;  // missing = filled + leftOpen, always
++    std::string skipped;             // why nothing was filled; empty when something was
++    std::vector<std::string> notes;  // warnings, and why points stayed open
++};
++
++struct MendReport {
++    std::vector<MendGap> gaps;
++    cv::Mat_<uchar> filled;  // 255 where a point was filled
++    cv::Mat_<uchar> review;  // 255 where a filled point has weak support in the CT
++    int points = 0, replaced = 0;
++    bool windingsChecked = false;
++};
++
++// Copies the CT box starting at voxel `lo` (x, y, z) of `size` (x, y, z) to `out` in ZYX order.
++using MendReadCt = std::function<void(const std::array<std::int64_t, 3>& lo, const std::array<std::int64_t, 3>& size, std::uint8_t* out)>;
++
++// The most CT one hole may hold in memory, in all its buffers together. Holes that need more
++// stay open. The volume reader's own cache is not part of it.
++inline constexpr std::int64_t kMendMaxScanBytes = std::int64_t(2) << 30;
++
++// What a report may say about where a volume is: a local path keeps only its last part,
++// an address loses its query, fragment and user name.
++std::string mendVolumeLabel(const std::string& location);
++
++// The first line of `text`, such as an error message, with every address in it cleaned the same
++// way, and without what a server answered: nothing follows an HTTP status. What `location` hides
++// is removed wherever it occurs, also outside a complete address.
++std::string mendPublicText(std::string text, const std::string& location);
++
++// What may be said when a remote volume cannot be read: its label and the HTTP status, if `error`
++// has one. The rest of `error` can repeat what the server sent, in any form, so none of it is kept.
++std::string mendReadFailure(const std::string& error, const std::string& location);
++
++// Fills `points` in place. Missing points are (-1, -1, -1). Coordinates are voxels of the CT
++// that `readCt` reads, whose extent is `shape` (x, y, z). Non-zero cells of `excluded`
++// (empty: none) are never filled, and a hole that contains one stays open as a whole.
++MendReport mendSurface(cv::Mat_<cv::Vec3f>& points, const std::array<std::int64_t, 3>& shape, const MendReadCt& readCt,
++                       const MendOptions& options = {}, const cv::Mat_<uchar>& excluded = {});
++
++}  // namespace vc::core::util
+diff --git a/volume-cartographer/core/src/mend/MendNumerics.cpp b/volume-cartographer/core/src/mend/MendNumerics.cpp
+new file mode 100644
+index 0000000..15f91b2
+--- /dev/null
++++ b/volume-cartographer/core/src/mend/MendNumerics.cpp
+@@ -0,0 +1,287 @@
++#include "MendNumerics.hpp"
++
++namespace vc::core::util::mend {
++
++std::vector<double> gaussianKernel(double sigma)
++{
++    const int radius = int(4.0 * sigma + 0.5);
++    std::vector<double> k(std::size_t(2 * radius + 1));
++    double sum = 0;
++    for (int i = -radius; i <= radius; ++i) sum += k[std::size_t(i + radius)] = std::exp(-0.5 * i * i / (sigma * sigma));
++    for (double& w : k) w /= sum;
++    return k;
++}
++
++namespace {
++
++int border(int i, int n, Border mode)
++{
++    if (i >= 0 && i < n) return i;
++    if (mode == Border::Nearest) return std::clamp(i, 0, n - 1);
++    // Half-sample symmetric: ... b a | a b c | c b ...
++    const int period = 2 * n;
++    i = ((i % period) + period) % period;
++    return i < n ? i : period - 1 - i;
++}
++
++
++void prefilter(std::vector<double>& c)
++{
++    const int n = int(c.size());
++    if (n < 2) return;
++    const double z = std::sqrt(3.0) - 2.0;
++    for (double& v : c) v *= 6.0;
++    double sum = c[0] + std::pow(z, n - 1) * c[std::size_t(n - 1)];
++    for (int k = 1; k < n - 1; ++k) sum += (std::pow(z, k) + std::pow(z, 2 * n - 2 - k)) * c[std::size_t(k)];
++    c[0] = sum / (1.0 - std::pow(z, 2 * n - 2));
++    for (int i = 1; i < n; ++i) c[std::size_t(i)] += z * c[std::size_t(i - 1)];
++    c[std::size_t(n - 1)] = (z * c[std::size_t(n - 2)] + c[std::size_t(n - 1)]) * z / (z * z - 1.0);
++    for (int i = n - 2; i >= 0; --i) c[std::size_t(i)] = z * (c[std::size_t(i + 1)] - c[std::size_t(i)]);
++}
++
++void weights(double x, int& first, double w[4])
++{
++    const double f = std::floor(x);
++    first = int(f) - 1;
++    const double t = x - f, u = 1 - t;
++    w[0] = u * u * u / 6;
++    w[1] = (3 * t * t * (t - 2) + 4) / 6;
++    w[2] = (3 * u * u * (u - 2) + 4) / 6;
++    w[3] = t * t * t / 6;
++}
++
++}  // namespace
++
++void blur(Points& p, double sigma, Border mode)
++{
++    const auto k = gaussianKernel(sigma);
++    const int radius = int(k.size() / 2);
++    Points q(p.size());
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            cv::Vec3d s(0, 0, 0);
++            for (int i = -radius; i <= radius; ++i) s += p(border(r + i, p.rows, mode), c) * k[std::size_t(i + radius)];
++            q(r, c) = s;
++        }
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            cv::Vec3d s(0, 0, 0);
++            for (int i = -radius; i <= radius; ++i) s += q(r, border(c + i, p.cols, mode)) * k[std::size_t(i + radius)];
++            p(r, c) = s;
++        }
++}
++
++void blur(Stack<double>& a, double sigma, Border mode)
++{
++    const auto k = gaussianKernel(sigma);
++    const int radius = int(k.size() / 2);
++    Stack<double> b(a.rows, a.cols, a.depth);
++    for (int r = 0; r < a.rows; ++r)
++        for (int i = -radius; i <= radius; ++i) {
++            const int from = border(r + i, a.rows, mode);
++            const double w = k[std::size_t(i + radius)];
++            const double* src = a.at(from, 0);
++            double* dst = b.at(r, 0);
++            for (std::size_t n = 0; n < std::size_t(a.cols) * std::size_t(a.depth); ++n) dst[n] += w * src[n];
++        }
++    std::fill(a.v.begin(), a.v.end(), 0.0);
++    for (int r = 0; r < a.rows; ++r)
++        for (int c = 0; c < a.cols; ++c)
++            for (int i = -radius; i <= radius; ++i) {
++                const double w = k[std::size_t(i + radius)];
++                const double* src = b.at(r, border(c + i, a.cols, mode));
++                double* dst = a.at(r, c);
++                for (int d = 0; d < a.depth; ++d) dst[d] += w * src[d];
++            }
++}
++
++Points normals(const Points& p, double sigma)
++{
++    Points a = p.clone(), dr, dc;
++    blur(a, sigma, Border::Nearest);
++    gradients(a, dr, dc);
++    Points n(p.size());
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) n(r, c) = unit(dc(r, c).cross(dr(r, c)));
++    return n;
++}
++
++double spacing(const Points& p, const Mask& known)
++{
++    std::vector<double> d;
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            if (!known(r, c)) continue;
++            if (r + 1 < p.rows && known(r + 1, c)) d.push_back(cv::norm(p(r + 1, c) - p(r, c)));
++            if (c + 1 < p.cols && known(r, c + 1)) d.push_back(cv::norm(p(r, c + 1) - p(r, c)));
++        }
++    return median(std::move(d));
++}
++
++Field distance(const Mask& m)
++{
++    // Rows first, then the lower envelope of parabolas along each column.
++    const double far = 1e12;
++    Field g(m.size(), far);
++    for (int r = 0; r < m.rows; ++r) {
++        double last = -far;
++        for (int c = 0; c < m.cols; ++c) {
++            if (!m(r, c)) last = c;
++            g(r, c) = std::min(far, (c - last) * (c - last));
++        }
++        last = far;
++        for (int c = m.cols - 1; c >= 0; --c) {
++            if (!m(r, c)) last = c;
++            g(r, c) = std::min(g(r, c), (last - c) * (last - c));
++        }
++    }
++    Field out(m.size());
++    std::vector<int> v(std::size_t(m.rows));
++    std::vector<double> z(std::size_t(m.rows) + 1);
++    for (int c = 0; c < m.cols; ++c) {
++        int k = 0;
++        v[0] = 0;
++        z[0] = -1e30;
++        z[1] = 1e30;
++        for (int q = 1; q < m.rows; ++q) {
++            double s;
++            for (;;) {
++                const int p = v[std::size_t(k)];
++                s = ((g(q, c) + double(q) * q) - (g(p, c) + double(p) * p)) / (2.0 * (q - p));
++                if (s > z[std::size_t(k)] || k == 0) break;
++                --k;
++            }
++            if (s <= z[std::size_t(k)]) { v[std::size_t(k)] = q; }
++            else { ++k; v[std::size_t(k)] = q; z[std::size_t(k)] = s; }
++            z[std::size_t(k) + 1] = 1e30;
++        }
++        k = 0;
++        for (int q = 0; q < m.rows; ++q) {
++            while (z[std::size_t(k) + 1] < q) ++k;
++            const int p = v[std::size_t(k)];
++            out(q, c) = std::sqrt(double(q - p) * (q - p) + g(p, c));
++        }
++    }
++    return out;
++}
++
++Plate::Plate(const Mask& free, double gradient, double bending, double pull)
++{
++    cv::Mat_<int> id(free.size(), -1);
++    for (int r = 0; r < free.rows; ++r)
++        for (int c = 0; c < free.cols; ++c)
++            if (free(r, c)) { id(r, c) = int(points_.size()); points_.push_back({c, r}); }
++    std::vector<Eigen::Triplet<double>> t;
++    t.reserve(points_.size() * 13);
++    auto inside = [&](int r, int c) { return r >= 0 && r < free.rows && c >= 0 && c < free.cols; };
++    static constexpr int dr[5] = {0, -1, 1, 0, 0}, dc[5] = {0, 0, 0, -1, 1};
++    static constexpr double w[5] = {4, -1, -1, -1, -1};
++    for (std::size_t n = 0; n < points_.size(); ++n) {
++        const int r = points_[n].y, c = points_[n].x;
++        for (int a = 0; a < 5; ++a) {
++            const int r1 = r + dr[a], c1 = c + dc[a];
++            if (!inside(r1, c1)) continue;
++            if (id(r1, c1) >= 0) t.emplace_back(int(n), id(r1, c1), gradient * w[a] + (a == 0 ? pull : 0.0));
++            // One row of D^2: D applied at every grid neighbour, free or not.
++            for (int b = 0; b < 5; ++b) {
++                const int r2 = r1 + dr[b], c2 = c1 + dc[b];
++                if (inside(r2, c2) && id(r2, c2) >= 0) t.emplace_back(int(n), id(r2, c2), bending * w[a] * w[b]);
++            }
++        }
++    }
++    Eigen::SparseMatrix<double> m(Eigen::Index(points_.size()), Eigen::Index(points_.size()));
++    m.setFromTriplets(t.begin(), t.end());
++    factor_.compute(m);
++    if (factor_.info() != Eigen::Success) throw std::runtime_error("The gap has no stable solve");
++}
++
++void Plate::solve(std::vector<double>& rhs) const
++{
++    Eigen::Map<Eigen::VectorXd> b(rhs.data(), Eigen::Index(rhs.size()));
++    b = factor_.solve(b).eval();
++}
++
++Points interpolate(const Points& p, const Mask& missing)
++{
++    const Plate plate(missing, 0, 1, 0);
++    Points known = p.clone();
++    for (const auto& q : plate.points()) known(q) = cv::Vec3d(0, 0, 0);
++    const Points rhs = stencil(stencil(known));
++    Points out = p.clone();
++    std::vector<double> b(plate.points().size());
++    for (int k = 0; k < 3; ++k) {
++        for (std::size_t n = 0; n < b.size(); ++n) b[n] = -rhs(plate.points()[n])[k];
++        plate.solve(b);
++        for (std::size_t n = 0; n < b.size(); ++n) out(plate.points()[n])[k] = b[n];
++    }
++    return out;
++}
++
++Points bridge(const Points& p, const Mask& missing)
++{
++    std::vector<cv::Point> at;
++    cv::Mat_<int> id(missing.size(), -1);
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c)
++            if (missing(r, c)) { id(r, c) = int(at.size()); at.push_back({c, r}); }
++    std::vector<Eigen::Triplet<double>> t;
++    Eigen::MatrixX3d rhs = Eigen::MatrixX3d::Zero(Eigen::Index(at.size()), 3);
++    for (std::size_t n = 0; n < at.size(); ++n) {
++        int links = 0;
++        for (const cv::Point d : {cv::Point(1, 0), cv::Point(-1, 0), cv::Point(0, 1), cv::Point(0, -1)}) {
++            const cv::Point q = at[n] + d;
++            if (q.x < 0 || q.y < 0 || q.x >= p.cols || q.y >= p.rows) continue;
++            ++links;
++            if (id(q) >= 0) t.emplace_back(int(n), id(q), -1.0);
++            else for (int k = 0; k < 3; ++k) rhs(Eigen::Index(n), k) += p(q)[k];
++        }
++        t.emplace_back(int(n), int(n), double(links));
++    }
++    Eigen::SparseMatrix<double> m(Eigen::Index(at.size()), Eigen::Index(at.size()));
++    m.setFromTriplets(t.begin(), t.end());
++    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> factor(m);
++    if (factor.info() != Eigen::Success) throw std::runtime_error("The gap has no stable solve");
++    const Eigen::MatrixX3d x = factor.solve(rhs);
++    Points out = p.clone();
++    for (std::size_t n = 0; n < at.size(); ++n)
++        out(at[n]) = cv::Vec3d(x(Eigen::Index(n), 0), x(Eigen::Index(n), 1), x(Eigen::Index(n), 2));
++    return out;
++}
++
++Spline::Spline(const Field& values) : c_(values.clone())
++{
++    std::vector<double> line(std::size_t(c_.rows));
++    for (int c = 0; c < c_.cols; ++c) {
++        for (int r = 0; r < c_.rows; ++r) line[std::size_t(r)] = c_(r, c);
++        prefilter(line);
++        for (int r = 0; r < c_.rows; ++r) c_(r, c) = line[std::size_t(r)];
++    }
++    line.resize(std::size_t(c_.cols));
++    for (int r = 0; r < c_.rows; ++r) {
++        for (int c = 0; c < c_.cols; ++c) line[std::size_t(c)] = c_(r, c);
++        prefilter(line);
++        for (int c = 0; c < c_.cols; ++c) c_(r, c) = line[std::size_t(c)];
++    }
++}
++
++double Spline::at(double row, double col) const
++{
++    auto mirror = [](int i, int n) {
++        if (n == 1) return 0;
++        const int period = 2 * (n - 1);
++        i = ((i % period) + period) % period;
++        return i < n ? i : period - i;
++    };
++    int r0, c0;
++    double wr[4], wc[4], out = 0;
++    weights(row, r0, wr);
++    weights(col, c0, wc);
++    for (int i = 0; i < 4; ++i) {
++        double s = 0;
++        for (int j = 0; j < 4; ++j) s += wc[j] * c_(mirror(r0 + i, c_.rows), mirror(c0 + j, c_.cols));
++        out += wr[i] * s;
++    }
++    return out;
++}
++
++}  // namespace vc::core::util::mend
+diff --git a/volume-cartographer/core/src/mend/MendNumerics.hpp b/volume-cartographer/core/src/mend/MendNumerics.hpp
+new file mode 100644
+index 0000000..f9a5231
+--- /dev/null
++++ b/volume-cartographer/core/src/mend/MendNumerics.hpp
+@@ -0,0 +1,177 @@
++#pragma once
++// Grid numerics for the CT-guided gap fill (MendSurface.cpp). Conventions match
++// the reference implementation (https://github.com/snesan821/mend): rows x cols
++// grids of XYZ in CT voxels, double precision, and the boundary rules of the
++// filters it was tuned with. test_mend_surface.cpp compares the two on an invented scan.
++
++#include <Eigen/Sparse>
++#include <Eigen/SparseCholesky>
++#include <opencv2/core.hpp>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <limits>
++#include <stdexcept>
++#include <unordered_map>
++#include <vector>
++
++namespace vc::core::util::mend {
++
++using Points = cv::Mat_<cv::Vec3d>;
++using Field = cv::Mat_<double>;
++using Mask = cv::Mat_<uchar>;
++
++inline cv::Vec3d unit(const cv::Vec3d& v) { return v * (1.0 / std::max(1e-12, cv::norm(v))); }
++
++// The middle value, or the mean of the two middle values.
++inline double median(std::vector<double> v)
++{
++    if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
++    const std::size_t k = v.size() / 2;
++    std::nth_element(v.begin(), v.begin() + k, v.end());
++    const double hi = v[k];
++    if (v.size() % 2) return hi;
++    return 0.5 * (hi + *std::max_element(v.begin(), v.begin() + k));
++}
++
++// Linear interpolation between order statistics.
++inline double quantile(std::vector<double> v, double q)
++{
++    if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
++    std::sort(v.begin(), v.end());
++    const double at = q * double(v.size() - 1);
++    const std::size_t i = std::min(std::size_t(at), v.size() - 1), j = std::min(i + 1, v.size() - 1);
++    return v[i] + (at - double(i)) * (v[j] - v[i]);
++}
++
++// The 128-voxel blocks of a CT box that lie near the surface. Everything else reads as zero.
++struct Blocks {
++    static constexpr std::int64_t kSide = 128, kBytes = kSide * kSide * kSide;
++    std::array<std::int64_t, 3> lo{};  // scan voxel (x, y, z) of the box's first voxel
++    std::unordered_map<std::int64_t, std::vector<std::uint8_t>> held;
++
++    static std::int64_t key(std::int64_t x, std::int64_t y, std::int64_t z) { return (z << 42) | (y << 21) | x; }
++    double at(int x, int y, int z) const
++    {
++        const std::int64_t a = lo[0] + x, b = lo[1] + y, c = lo[2] + z;
++        const auto block = held.find(key(a / kSide, b / kSide, c / kSide));
++        if (block == held.end()) return 0;
++        return double(block->second[std::size_t(((c % kSide) * kSide + b % kSide) * kSide + a % kSide)]);
++    }
++};
++
++// One CT box, ZYX order: every voxel, or for a large box only some blocks. `origin` is the XYZ of its first voxel.
++struct Box {
++    std::array<int, 3> size{};  // x, y, z
++    cv::Vec3d origin;
++    const std::uint8_t* voxels = nullptr;
++    const Blocks* blocks = nullptr;  // used instead of `voxels` when set
++
++    // Trilinear at a position local to the box, clamped to its edge, single precision.
++    float sample(const cv::Vec3d& p) const
++    {
++        int i[3], j[3];
++        double f[3];
++        for (int a = 0; a < 3; ++a) {
++            const double x = std::clamp(p[a], 0.0, double(size[a] - 1));
++            i[a] = std::min(int(x), size[a] - 1);
++            j[a] = std::min(i[a] + 1, size[a] - 1);
++            f[a] = x - i[a];
++        }
++        const std::size_t sx = std::size_t(size[0]), sxy = sx * std::size_t(size[1]);
++        auto at = [&](int x, int y, int z) { return blocks ? blocks->at(x, y, z) : double(voxels[std::size_t(z) * sxy + std::size_t(y) * sx + std::size_t(x)]); };
++        double out = 0;
++        for (int c = 0; c < 8; ++c) {
++            const double w = ((c & 1) ? f[0] : 1 - f[0]) * ((c & 2) ? f[1] : 1 - f[1]) * ((c & 4) ? f[2] : 1 - f[2]);
++            if (w != 0) out += w * at((c & 1) ? j[0] : i[0], (c & 2) ? j[1] : i[1], (c & 4) ? j[2] : i[2]);
++        }
++        return float(out);
++    }
++};
++
++// Values along each grid point's normal: rows x cols x depth.
++template <class T>
++struct Stack {
++    int rows = 0, cols = 0, depth = 0;
++    std::vector<T> v;
++    Stack() = default;
++    Stack(int r, int c, int d) : rows(r), cols(c), depth(d), v(std::size_t(r) * std::size_t(c) * std::size_t(d)) {}
++    T* at(int r, int c) { return v.data() + (std::size_t(r) * std::size_t(cols) + std::size_t(c)) * std::size_t(depth); }
++    const T* at(int r, int c) const { return v.data() + (std::size_t(r) * std::size_t(cols) + std::size_t(c)) * std::size_t(depth); }
++};
++
++std::vector<double> gaussianKernel(double sigma);
++enum class Border { Nearest, Reflect };
++// Separable Gaussian over rows and cols, truncated at four sigma.
++void blur(Points& p, double sigma, Border border);
++void blur(Stack<double>& s, double sigma, Border border);
++
++// Central differences inside, one-sided at the edge.
++template <class M>
++void gradients(const M& a, M& dRow, M& dCol)
++{
++    using T = typename M::value_type;
++    dRow.create(a.size());
++    dCol.create(a.size());
++    for (int r = 0; r < a.rows; ++r)
++        for (int c = 0; c < a.cols; ++c) {
++            const int r0 = std::max(r - 1, 0), r1 = std::min(r + 1, a.rows - 1);
++            const int c0 = std::max(c - 1, 0), c1 = std::min(c + 1, a.cols - 1);
++            dRow(r, c) = T(a(r1, c) - a(r0, c)) * (1.0 / std::max(1, r1 - r0));
++            dCol(r, c) = T(a(r, c1) - a(r, c0)) * (1.0 / std::max(1, c1 - c0));
++        }
++}
++
++Points normals(const Points& p, double sigma);
++double spacing(const Points& p, const Mask& known);
++
++// Exact Euclidean distance of every non-zero point to the nearest zero point.
++Field distance(const Mask& m);
++
++// 4u minus the four neighbours, with zero outside the grid.
++template <class M>
++M stencil(const M& u)
++{
++    M out(u.size());
++    for (int r = 0; r < u.rows; ++r)
++        for (int c = 0; c < u.cols; ++c) {
++            auto s = u(r, c) * 4.0;
++            if (r > 0) s -= u(r - 1, c);
++            if (r + 1 < u.rows) s -= u(r + 1, c);
++            if (c > 0) s -= u(r, c - 1);
++            if (c + 1 < u.cols) s -= u(r, c + 1);
++            out(r, c) = s;
++        }
++    return out;
++}
++
++// (gradient D + bending D^2 + pull I) restricted to the points of a mask, where D is `stencil`.
++class Plate {
++public:
++    Plate(const Mask& free, double gradient, double bending, double pull);
++    void solve(std::vector<double>& rhs) const;
++    const std::vector<cv::Point>& points() const { return points_; }
++
++private:
++    std::vector<cv::Point> points_;
++    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>, Eigen::Lower> factor_;
++};
++
++// The smooth fill: least squared `stencil` with every known point fixed.
++Points interpolate(const Points& p, const Mask& missing);
++// Harmonic stand-in values with free outer edges.
++Points bridge(const Points& p, const Mask& missing);
++
++// Cubic B-spline values on a grid with whole-sample mirror boundaries.
++class Spline {
++public:
++    explicit Spline(const Field& values);
++    double at(double row, double col) const;
++
++private:
++    Field c_;
++};
++
++}  // namespace vc::core::util::mend
+diff --git a/volume-cartographer/core/src/mend/MendSolve.cpp b/volume-cartographer/core/src/mend/MendSolve.cpp
+new file mode 100644
+index 0000000..260249b
+--- /dev/null
++++ b/volume-cartographer/core/src/mend/MendSolve.cpp
+@@ -0,0 +1,712 @@
++#include "MendSolve.hpp"
++
++#include <Eigen/Eigenvalues>
++#include <opencv2/imgproc.hpp>
++
++#include <array>
++
++namespace vc::core::util::mend {
++
++namespace {
++
++struct Settings {
++    std::vector<int> depths;
++    double bending, attraction;
++    int cap;
++    double across, gain, attenuation, priorSd;
++    bool recenter;
++    double temperature = 0.20, ridge = 300, damping = 0.85;
++};
++const Settings kFine{{10, 7, 5, 3}, 9., .010, 16, 1.1, 1.14, .12, 1.5, false};
++const Settings kWide{{13, 11, 9, 8, 7, 6, 5, 4}, 35., .001, 36, 1.25, 1.15, .06, 2., true};
++
++Mask interior(const Mask& m)
++{
++    Mask out(m.size(), uchar(0));
++    for (int r = 1; r + 1 < m.rows; ++r)
++        for (int c = 1; c + 1 < m.cols; ++c) out(r, c) = !m(r, c);
++    return out;
++}
++
++int count(const Mask& m) { return cv::countNonZero(m); }
++
++// Linear in depth between the integer samples of `raw`, around `height`.
++Stack<double> profiles(const Stack<float>& raw, const Field& height, int depth)
++{
++    Stack<double> out(raw.rows, raw.cols, 2 * depth + 1);
++    for (int r = 0; r < raw.rows; ++r)
++        for (int c = 0; c < raw.cols; ++c) {
++            const double z = height(r, c) + raw.depth / 2;
++            const int i = int(std::floor(z));
++            if (i < depth || i + depth + 1 >= raw.depth) throw std::runtime_error("Profile exceeds displacement budget");
++            const double f = z - i;
++            const float* a = raw.at(r, c) + i - depth;
++            double* o = out.at(r, c);
++            for (int k = 0; k <= 2 * depth; ++k) o[k] = double(a[k]) * (1 - f) + double(a[k + 1]) * f;
++        }
++    return out;
++}
++
++double stdev(const double* v, int n)
++{
++    double m = 0, s = 0;
++    for (int i = 0; i < n; ++i) m += v[i];
++    m /= n;
++    for (int i = 0; i < n; ++i) s += (v[i] - m) * (v[i] - m);
++    return std::sqrt(s / n);
++}
++
++// Offsets that best match the average profile of the known rim (21 samples, +-5).
++Field rimMatch(const Stack<double>& v, int first, const Mask& known, const Settings& cfg)
++{
++    std::array<double, 11> t{};
++    int n = 0;
++    for (int r = 0; r < v.rows; ++r)
++        for (int c = 0; c < v.cols; ++c) {
++            if (!known(r, c)) continue;
++            const double* a = v.at(r, c) + first + 5;
++            double m = 0;
++            for (int i = 0; i < 11; ++i) m += a[i];
++            m /= 11;
++            const double sd = stdev(a, 11);
++            for (int i = 0; i < 11; ++i) t[std::size_t(i)] += (a[i] - m) / (sd + 7.);
++            ++n;
++        }
++    for (double& x : t) x /= n;
++    double m = 0;
++    for (double x : t) m += x;
++    m /= 11;
++    const double sd = stdev(t.data(), 11);
++    for (double& x : t) x = (x - m) / (sd + 1e-6);
++
++    Field out(v.rows, v.cols);
++    std::vector<double> rim;
++    for (int r = 0; r < v.rows; ++r)
++        for (int c = 0; c < v.cols; ++c) {
++            const double* a = v.at(r, c) + first;
++            double score[11], best = -1e30;
++            for (int k = 0; k < 11; ++k) {
++                double dot = 0, sum = 0, square = 0;
++                for (int i = 0; i < 11; ++i) {
++                    const double x = a[k + i];
++                    dot += x * t[std::size_t(i)] / 11.;
++                    sum += x;
++                    square += x * x;
++                }
++                const double var = square / 11 - (sum / 11) * (sum / 11);
++                score[k] = dot / std::sqrt(std::max(var, 0.) + 64.);
++                best = std::max(best, score[k]);
++            }
++            double w = 0, wt = 0;
++            for (int k = 0; k < 11; ++k) {
++                const double d = k - 5;
++                const double q = std::exp((score[k] - best) / cfg.temperature) * std::exp(-.5 * d * d / (cfg.priorSd * cfg.priorSd));
++                w += q;
++                wt += q * d;
++            }
++            out(r, c) = wt / w;
++            if (known(r, c)) rim.push_back(out(r, c));
++        }
++    if (cfg.recenter) out -= cv::Scalar(median(std::move(rim)));
++    return out;
++}
++
++// Height differences between grid neighbours measured in the CT, scattered to both ends.
++Field slopes(const Stack<double>& v, int first, int n, const Settings& cfg)
++{
++    Stack<double> g(v.rows, v.cols, n);
++    for (int r = 0; r < v.rows; ++r)
++        for (int c = 0; c < v.cols; ++c) {
++            const double* a = v.at(r, c) + first;
++            double* o = g.at(r, c);
++            o[0] = a[1] - a[0];
++            o[n - 1] = a[n - 1] - a[n - 2];
++            for (int k = 1; k + 1 < n; ++k) o[k] = .5 * (a[k + 1] - a[k - 1]);
++        }
++    Field rhs(v.rows, v.cols, 0.0);
++    auto pair = [&](int r0, int c0, int r1, int c1) {
++        const double *a = v.at(r0, c0) + first, *b = v.at(r1, c1) + first, *ga = g.at(r0, c0), *gb = g.at(r1, c1);
++        double dg = 0, gg = 0, dd = 0;
++        for (int k = 0; k < n; ++k) {
++            const double d = b[k] - a[k], q = .5 * (ga[k] + gb[k]);
++            dg += d * q;
++            gg += q * q;
++            dd += d * d;
++        }
++        const double s = -dg / (gg + cfg.attenuation * dd + cfg.ridge);
++        rhs(r0, c0) -= s;
++        rhs(r1, c1) += s;
++    };
++    for (int r = 0; r < v.rows; ++r)
++        for (int c = 0; c < v.cols; ++c) {
++            if (r + 1 < v.rows) pair(r, c, r + 1, c);
++            if (c + 1 < v.cols) pair(r, c, r, c + 1);
++        }
++    rhs *= cfg.gain;
++    return rhs;
++}
++
++struct Registered {
++    Points points;
++    std::string problem;
++};
++
++Registered registration(const Box& ct, const Points& base, const Mask& missing, const Mask& others, int factor,
++                        const Settings& cfg, std::map<std::string, double>& diag)
++{
++    const int h = factor * (base.rows - 1) + 1, w = factor * (base.cols - 1) + 1;
++    Points x(h, w);
++    Mask active(h, w), known(h, w, uchar(0));
++    if (factor == 1) {
++        x = base.clone();
++        active = missing.clone();
++    } else {
++        std::vector<Spline> s;
++        for (int k = 0; k < 3; ++k) {
++            Field f;
++            cv::extractChannel(base, f, k);
++            s.emplace_back(f);
++        }
++        for (int r = 0; r < h; ++r)
++            for (int c = 0; c < w; ++c) {
++                const double y = double(r) / factor, z = double(c) / factor;
++                x(r, c) = cv::Vec3d(s[0].at(y, z), s[1].at(y, z), s[2].at(y, z));
++                // A refined point is free when bilinear weight falls on a missing one.
++                const int r0 = r / factor, c0 = c / factor;
++                bool on = false;
++                for (int a = 0; a <= (r % factor ? 1 : 0); ++a)
++                    for (int b = 0; b <= (c % factor ? 1 : 0); ++b) on |= missing(r0 + a, c0 + b) != 0;
++                active(r, c) = on;
++            }
++    }
++    if (count(active) > kMaxUnknowns) return {base, "oversize"};
++    int visible = 0;
++    for (int r = factor; r + 1 < h; r += factor)
++        for (int c = factor; c + 1 < w; c += factor) {
++            known(r, c) = !active(r, c) && !others(r / factor, c / factor);
++            visible += known(r, c) != 0;
++        }
++    if (!visible) return {base, "narrow-rim"};
++    const Points n = normals(x, 2.);
++    const int needed = std::max(*std::max_element(cfg.depths.begin(), cfg.depths.end()), 10) + 1;
++    Field hi(h, w), lo(h, w);
++    double room = 1e30;
++    for (int r = 0; r < h; ++r)
++        for (int c = 0; c < w; ++c) {
++            if (cv::norm(n(r, c)) < .99) return {base, "degenerate"};
++            double up = 1e30, down = 1e30;
++            for (int k = 0; k < 3; ++k) {
++                const double extent = ct.size[std::size_t(k)] - 1, d = std::max(std::abs(n(r, c)[k]), 1e-12), q = x(r, c)[k];
++                up = std::min(up, (n(r, c)[k] >= 0 ? extent - q : q) / d);
++                down = std::min(down, (n(r, c)[k] < 0 ? extent - q : q) / d);
++            }
++            hi(r, c) = up;
++            lo(r, c) = down;
++            room = std::min({room, up, down});
++        }
++    if (room < needed) return {base, "short-volume"};
++    const int radius = cfg.cap + needed;
++    Stack<float> raw(h, w, 2 * radius + 1);
++    for (int r = 0; r < h; ++r)
++        for (int c = 0; c < w; ++c) {
++            float* o = raw.at(r, c);
++            for (int t = -radius; t <= radius; ++t) o[t + radius] = ct.sample(x(r, c) + n(r, c) * double(t));
++        }
++    const Plate plate(active, 1, cfg.bending, cfg.attraction);
++    Field z(h, w, 0.0);
++    std::vector<double> b(plate.points().size());
++    double clipped = 0, last = 0;
++    Stack<double> v;
++    int reach = 0;
++    auto clampTo = [&](int margin) {
++        for (int r = 0; r < h; ++r)
++            for (int c = 0; c < w; ++c)
++                z(r, c) = std::clamp(z(r, c), -std::min(double(cfg.cap), lo(r, c) - margin), std::min(double(cfg.cap), hi(r, c) - margin));
++    };
++    for (const int depth : cfg.depths) {
++        reach = std::max(depth, 10);
++        clampTo(reach + 1);
++        v = profiles(raw, z, reach);
++        blur(v, cfg.across, Border::Reflect);
++        Field rhs = slopes(v, reach - depth, 2 * depth + 1, cfg);
++        if (cfg.attraction != 0) rhs += cfg.attraction * rimMatch(v, reach - 10, known, cfg);
++        const Field bend = stencil(stencil(z));
++        for (std::size_t i = 0; i < b.size(); ++i) b[i] = rhs(plate.points()[i]) - cfg.bending * bend(plate.points()[i]);
++        plate.solve(b);
++        double sum = 0, over = 0;
++        for (std::size_t i = 0; i < b.size(); ++i) {
++            const auto q = plate.points()[i];
++            const double d = cfg.damping * b[i];
++            z(q) += d;
++            sum += d * d;
++            over += z(q) > hi(q) - reach - 1 || -z(q) > lo(q) - reach - 1 || std::abs(z(q)) > cfg.cap;
++        }
++        last = std::sqrt(sum / double(b.size()));
++        clipped = std::max(clipped, over / double(b.size()));
++    }
++    clampTo(2);
++    double peak = 0, square = 0;
++    std::vector<double> contrast;
++    for (const auto& q : plate.points()) {
++        peak = std::max(peak, std::abs(z(q)));
++        square += z(q) * z(q);
++        contrast.push_back(stdev(v.at(q.y, q.x) + reach - 3, 7));
++    }
++    diag["shift_max"] = peak;
++    diag["shift_rms"] = std::sqrt(square / double(plate.points().size()));
++    diag["last_rms"] = last;
++    diag["contrast"] = median(std::move(contrast));
++    diag["clip_fraction"] = clipped;
++    Points out(base.size());
++    for (int r = 0; r < base.rows; ++r)
++        for (int c = 0; c < base.cols; ++c) out(r, c) = x(r * factor, c * factor) + n(r * factor, c * factor) * z(r * factor, c * factor);
++    return {out, ""};
++}
++
++// Even out the spacing of filled points on the surface they define.
++Points distribute(Points q, const Mask& m, const Mask& known, std::map<std::string, double>& diag)
++{
++    const double step = spacing(q, known);
++    std::vector<double> lengths;
++    for (int r = 0; r < q.rows; ++r)
++        for (int c = 0; c < q.cols; ++c) {
++            if (m(r, c)) continue;
++            if (r + 1 < q.rows && !m(r + 1, c)) lengths.push_back(cv::norm(q(r + 1, c) - q(r, c)));
++            if (c + 1 < q.cols && !m(r, c + 1)) lengths.push_back(cv::norm(q(r, c + 1) - q(r, c)));
++        }
++    const double scatter = stdev(lengths.data(), int(lengths.size())) / step;
++    diag["rim_scatter"] = scatter;
++    if (scatter > .10 || count(m) < 4) return q;
++    const Plate harmonic(m, 1, 0, 0), smooth(m, 1, 6., 0);
++    const auto& at = harmonic.points();
++    const Field d = distance(m);
++    for (int pass = 0; pass < 3; ++pass) {
++        Points a = q.clone(), y, x;
++        blur(a, .8, Border::Nearest);
++        gradients(a, y, x);
++        Points need(q.size());
++        for (int r = 0; r < q.rows; ++r)
++            for (int c = 0; c < q.cols; ++c) {
++                const double u = y(r, c).dot(y(r, c)) / (step * step), v = x(r, c).dot(x(r, c)) / (step * step), w = y(r, c).dot(x(r, c)) / (step * step);
++                const double det = std::sqrt(std::max(u * v - w * w, 1e-4)), k = 1 / (det * std::sqrt(u + v + 2 * det));
++                need(r, c) = cv::Vec3d(k * (v + det) - 1, k * (u + det) - 1, -1.4 * w * k);
++            }
++        Points observed = need.clone();
++        for (const auto& p : at) observed(p) = cv::Vec3d(0, 0, 0);
++        const Points pull = stencil(observed);
++        std::vector<double> b(at.size());
++        for (int k = 0; k < 3; ++k) {
++            for (std::size_t i = 0; i < b.size(); ++i) b[i] = -pull(at[i])[k];
++            harmonic.solve(b);
++            for (std::size_t i = 0; i < b.size(); ++i) need(at[i])[k] -= b[i];
++        }
++        for (auto& p : need)
++            for (int k = 0; k < 3; ++k) p[k] = std::clamp(p[k], -.24, .24);
++        Points gr, gc;
++        gradients(need, gr, gc);
++        std::vector<double> sr(at.size()), sc(at.size());
++        for (std::size_t i = 0; i < at.size(); ++i) {
++            sr[i] = -(gr(at[i])[0] + gc(at[i])[2]);
++            sc[i] = -(gc(at[i])[1] + gr(at[i])[2]);
++        }
++        smooth.solve(sr);
++        smooth.solve(sc);
++        const double gain = pass == 0 ? 1.31 : 1.05;
++        double factor = 1;
++        for (std::size_t i = 0; i < at.size(); ++i) {
++            sr[i] *= gain;
++            sc[i] *= gain;
++            factor = std::min(factor, .65 * d(at[i]) / std::max(1e-12, std::hypot(sr[i], sc[i])));
++        }
++        cv::Mat_<cv::Vec2d> uv(q.size());
++        bool good = false;
++        for (; factor >= .125; factor *= .5) {
++            for (int r = 0; r < q.rows; ++r)
++                for (int c = 0; c < q.cols; ++c) uv(r, c) = cv::Vec2d(r, c);
++            for (std::size_t i = 0; i < at.size(); ++i) uv(at[i]) += cv::Vec2d(sr[i], sc[i]) * factor;
++            double least = 1e30;
++            auto det = [](const cv::Vec2d& e, const cv::Vec2d& f) { return e[0] * f[1] - e[1] * f[0]; };
++            for (int r = 0; r + 1 < q.rows; ++r)
++                for (int c = 0; c + 1 < q.cols; ++c) {
++                    const auto &i = uv(r, c), &j = uv(r, c + 1), &k = uv(r + 1, c), &l = uv(r + 1, c + 1);
++                    least = std::min({least, det(k - i, j - i), det(j - l, k - l)});
++                }
++            if (least >= .5) { good = true; break; }
++        }
++        if (!good) break;
++        std::vector<cv::Vec3d> moved(at.size());
++        for (int k = 0; k < 3; ++k) {
++            Field f;
++            cv::extractChannel(q, f, k);
++            const Spline s(f);
++            for (std::size_t i = 0; i < at.size(); ++i) moved[i][k] = s.at(uv(at[i])[0], uv(at[i])[1]);
++        }
++        for (std::size_t i = 0; i < at.size(); ++i) q(at[i]) = moved[i];
++    }
++    return q;
++}
++
++void add(Estimate& e, const char* flag) { if (!e.has(flag)) e.flags.push_back(flag); }
++
++void checkShape(Estimate& e, const Mask& m, double step)
++{
++    const Points& p = e.points;
++    double least = 1e30, most = 0, bend = 1;
++    int flips = 0, rimFlips = 0;
++    auto edge = [&](int r, int c, int r1, int c1) {
++        if (!m(r, c) && !m(r1, c1)) return;
++        const double d = cv::norm(p(r1, c1) - p(r, c)) / step;
++        least = std::min(least, d);
++        most = std::max(most, d);
++    };
++    cv::Mat_<cv::Vec3d> u(p.rows - 1, p.cols - 1), v(p.rows - 1, p.cols - 1);
++    Mask f(u.size()), g(u.size());
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            if (r + 1 < p.rows) edge(r, c, r + 1, c);
++            if (c + 1 < p.cols) edge(r, c, r, c + 1);
++            if (r + 1 == p.rows || c + 1 == p.cols) continue;
++            const cv::Vec3d &a = p(r, c), &b = p(r, c + 1), &d = p(r + 1, c), &z = p(r + 1, c + 1);
++            u(r, c) = unit((b - a).cross(d - a));
++            v(r, c) = unit((d - z).cross(b - z));
++            f(r, c) = m(r, c) || m(r, c + 1) || m(r + 1, c);
++            g(r, c) = m(r + 1, c + 1) || m(r, c + 1) || m(r + 1, c);
++        }
++    auto turn = [&](double cosine, bool touched) {
++        if (touched) flips += cosine <= 0;
++        else rimFlips += cosine <= 0;
++    };
++    for (int r = 0; r < u.rows; ++r)
++        for (int c = 0; c < u.cols; ++c) {
++            const double q = u(r, c).dot(v(r, c));
++            if (f(r, c) || g(r, c)) bend = std::min(bend, q);
++            turn(q, f(r, c) || g(r, c));
++            if (r + 1 < u.rows) turn(v(r, c).dot(u(r + 1, c)), g(r, c) || f(r + 1, c));
++            if (c + 1 < u.cols) turn(v(r, c).dot(u(r, c + 1)), g(r, c) || f(r, c + 1));
++        }
++    e.metrics["edge_min"] = least;
++    e.metrics["edge_max"] = most;
++    e.metrics["min_cos"] = bend;
++    e.metrics["opposite_edges"] = flips;
++    if (bend < .5 || least < .6 || most > 1.5 || flips) add(e, "distortion");
++    if (rimFlips) add(e, "folded-rim");
++}
++
++// How well the traced rim itself agrees with the CT.
++void checkRim(Estimate& e, const Points& p, const Mask& hidden, const Box& ct, double step)
++{
++    const Mask ok = interior(hidden);
++    std::vector<std::array<double, 21>> rays;
++    double orientation = 0;
++    for (int r = 1; r + 1 < p.rows; ++r)
++        for (int c = 1; c + 1 < p.cols; ++c) {
++            if (!ok(r, c) || hidden(r - 1, c) || hidden(r + 1, c) || hidden(r, c - 1) || hidden(r, c + 1)) continue;
++            const cv::Vec3d y = (p(r + 1, c) - p(r - 1, c)) * .5, x = (p(r, c + 1) - p(r, c - 1)) * .5;
++            const cv::Vec3d n = unit(x.cross(y)), u = unit(x), v = n.cross(u), q = p(r, c);
++            for (int k = 0; k < 3; ++k)
++                if (std::min(q[k], ct.size[std::size_t(k)] - 1 - q[k]) < 10) return add(e, "inadequate-rim");
++            std::array<double, 21> ray;
++            for (int t = -10; t <= 10; ++t) ray[std::size_t(t + 10)] = ct.sample(q + n * double(t));
++            rays.push_back(ray);
++            Eigen::Matrix3d tensor = Eigen::Matrix3d::Zero();
++            for (int t = 3; t < 18; t += 2) {
++                const cv::Vec3d at = q + n * double(t - 10);
++                Eigen::Vector3d g;
++                int k = 0;
++                for (const auto& axis : {n, u, v}) g[k++] = double(ct.sample(at + axis * 1.6) - ct.sample(at - axis * 1.6));
++                tensor += g * g.transpose();
++            }
++            const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(tensor);
++            const auto& l = eig.eigenvalues();
++            orientation += eig.eigenvectors()(0, 2) * eig.eigenvectors()(0, 2) * (l[2] - l[1]) / (l[2] + 200.);
++        }
++    if (rays.empty()) return add(e, "inadequate-rim");
++    orientation /= double(rays.size());
++    std::array<double, 19> all{};
++    std::array<double, 11> middle{};
++    for (const auto& ray : rays) {
++        double s[21], g[19];
++        for (int i = 0; i < 21; ++i) s[i] = (ray[std::size_t(i ? i - 1 : 0)] + ray[std::size_t(i)] + ray[std::size_t(i < 20 ? i + 1 : 20)]) / 3;
++        for (int i = 0; i < 19; ++i) g[i] = s[i + 2] - s[i];
++        auto join = [](const double* a, int n, double* sum) {
++            double m = 0;
++            for (int i = 0; i < n; ++i) m += a[i];
++            m /= n;
++            const double sd = stdev(a, n) + 3.;
++            for (int i = 0; i < n; ++i) sum[i] += (a[i] - m) / sd;
++        };
++        join(g, 19, all.data());
++        join(g + 4, 11, middle.data());
++    }
++    for (double& x : all) x /= double(rays.size());
++    for (double& x : middle) x /= double(rays.size());
++    const double coherence = .5 * (stdev(all.data(), 19) + stdev(middle.data(), 11));
++    e.metrics["rim_orientation"] = orientation;
++    e.metrics["rim_coherence"] = coherence;
++    const bool weak = step >= 12 ? orientation < .4 || (orientation < .51 && coherence < .09) : orientation < .32 || coherence < .16;
++    if (weak) add(e, "check-frame");
++}
++
++double rimBend(const Points& p, const Mask& hidden)
++{
++    const Points s = stencil(p), n = normals(p, .8);
++    std::vector<double> v;
++    for (int r = 1; r + 1 < p.rows; ++r)
++        for (int c = 1; c + 1 < p.cols; ++c)
++            if (!hidden(r, c) && !hidden(r - 1, c) && !hidden(r + 1, c) && !hidden(r, c - 1) && !hidden(r, c + 1)) v.push_back(s(r, c).dot(n(r, c)));
++    return v.empty() ? 0. : stdev(v.data(), int(v.size()));
++}
++
++// Correlation of a 17-voxel profile across each point with the average profile of the
++// rim, best of five offsets, averaged over about 32 voxels of surface.
++Field agreement(Stack<double> v, const Mask& observed, double step)
++{
++    blur(v, 1., Border::Reflect);
++    std::array<double, 25> sum{};
++    int n = 0;
++    for (int r = 0; r < v.rows; ++r)
++        for (int c = 0; c < v.cols; ++c)
++            if (observed(r, c)) {
++                for (int k = 0; k < 25; ++k) sum[std::size_t(k)] += v.at(r, c)[k];
++                ++n;
++            }
++    double rim[17], mean = 0, energy = 0;
++    for (int k = 0; k < 17; ++k) mean += rim[k] = sum[std::size_t(k + 4)] / std::max(n, 1);
++    mean /= 17;
++    for (double& x : rim) { x -= mean; energy += x * x; }
++    Stack<double> best(v.rows, v.cols, 1);
++    for (int r = 0; r < v.rows; ++r)
++        for (int c = 0; c < v.cols; ++c) {
++            double top = -1;
++            for (int offset = 2; offset <= 6; ++offset) {
++                const double* a = v.at(r, c) + offset;
++                double m = 0, dot = 0, square = 0;
++                for (int k = 0; k < 17; ++k) m += a[k];
++                m /= 17;
++                for (int k = 0; k < 17; ++k) { dot += (a[k] - m) * rim[k]; square += (a[k] - m) * (a[k] - m); }
++                top = std::max(top, dot / std::sqrt(square * energy + 17 * 25.));
++            }
++            best.at(r, c)[0] = top;
++        }
++    blur(best, 32. / step, Border::Reflect);
++    Field out(v.rows, v.cols);
++    for (int r = 0; r < v.rows; ++r)
++        for (int c = 0; c < v.cols; ++c) out(r, c) = best.at(r, c)[0];
++    return out;
++}
++
++}  // namespace
++
++int refinement(double step, int missing)
++{
++    // Half to even, as the reference rounds.
++    int f = std::max(1, int(std::nearbyint(step / 2.25)));
++    while (double(missing) * f * f > 45000 && f > 1 && step / (f - 1) <= 4.5) --f;
++    return f;
++}
++
++Estimate solveGap(const Points& p, const Mask& hole, const Mask& others, const Box& ct)
++{
++    Estimate e;
++    e.suspect = Mask(hole.size(), uchar(0));
++    const Mask hidden(hole | others);
++    const Mask known(hidden == 0);
++    const double step = spacing(p, known);
++    const int missing = count(hole);
++    const int factor = refinement(step, missing);
++    if (double(p.rows) * p.cols * factor * factor > kMaxWindow) throw std::runtime_error("oversize");
++    const Points base = interpolate(p, hole);
++    const double bend = rimBend(base, hidden);
++    e.metrics["step"] = step;
++    const Settings& cfg = step >= 12. || step * std::sqrt(double(missing)) >= 165. ? kWide : kFine;
++    auto first = registration(ct, base, hole, others, factor, cfg, e.metrics);
++    e.points = base;
++    if (!first.problem.empty()) {
++        add(e, first.problem.c_str());
++        checkShape(e, hole, step);
++        return e;
++    }
++    // Smooth geometry is the better guide on faint, tightly packed layers.
++    const double shift = e.metrics["shift_rms"];
++    const double trust = 1. - .6 * std::exp(-(bend / .2) * (bend / .2) - (shift / .5) * (shift / .5));
++    Points x(base + trust * (first.points - base));
++    // A second solve without the rim match shows where the answer depends on it.
++    Settings free = cfg;
++    free.attraction = 0;
++    free.gain = 1;
++    free.bending *= 2;
++    free.attenuation = .15;
++    std::map<std::string, double> unused;
++    const auto second = registration(ct, base, hole, others, factor, free, unused);
++    if (!second.problem.empty()) add(e, "no-crosscheck");
++    Field delta(p.size(), 0.0);
++    std::vector<double> apart;
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            delta(r, c) = cv::norm(second.points(r, c) - x(r, c));
++            if (hole(r, c)) apart.push_back(delta(r, c));
++        }
++    const double disagree = quantile(std::move(apart), .95);
++    x = distribute(x, hole, Mask(hole == 0), e.metrics);
++    const Points n = normals(x, .8);
++    // Filled points are stored in single precision, as they are written.
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) e.points(r, c) = hole(r, c) ? cv::Vec3d(cv::Vec3f(x(r, c) + ct.origin)) - ct.origin : p(r, c);
++    checkShape(e, hole, step);
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c)
++            for (int k = 0; k < 3; ++k)
++                if (std::min(x(r, c)[k], ct.size[std::size_t(k)] - 1 - x(r, c)[k]) < 6 * std::abs(n(r, c)[k])) {
++                    add(e, "outside-crop");
++                    return e;
++                }
++    // Compare the CT on the surface with the material six voxels to either side.
++    const Mask visible = interior(hidden);
++    std::vector<double> spreads, centres;
++    Field mid(p.size()), strength(p.size());
++    double support = 0, rimSupport = 0, dark = 0, rimDark = 0;
++    Stack<double> rays(p.rows, p.cols, 25);
++    int rim = 0;
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            for (int t = -12; t <= 12; ++t) rays.at(r, c)[t + 12] = ct.sample(x(r, c) + n(r, c) * double(t));
++            const double* ray = rays.at(r, c) + 6;
++            mid(r, c) = ray[6];
++            strength(r, c) = ray[6] - .5 * (ray[0] + ray[12]);
++            if (hole(r, c)) { support += strength(r, c); dark += ray[6] < 55.; }
++            if (visible(r, c)) {
++                rimSupport += strength(r, c);
++                rimDark += ray[6] < 55.;
++                spreads.push_back(stdev(ray, 13));
++                centres.push_back(ray[6]);
++                ++rim;
++            }
++        }
++    e.support = agreement(rays, known, step);
++    support /= missing;
++    dark /= missing;
++    rimSupport /= std::max(rim, 1);
++    rimDark /= std::max(rim, 1);
++    const double spread = median(std::move(spreads)), centre = median(std::move(centres));
++    e.metrics["dark"] = dark;
++    e.metrics["support"] = support;
++    e.metrics["disagree95"] = disagree;
++    const double scatter = e.metrics["rim_scatter"];
++    if (scatter > .20) add(e, "severe-irregularity");
++    else if (scatter > .10) add(e, "irregular-rim");
++    if (bend > std::max(3., .42 * step)) add(e, "rough-rim");
++    if (e.metrics["contrast"] < 6.) add(e, "low-contrast");
++    if (e.metrics["last_rms"] > .36) add(e, "unstable");
++    if (e.metrics["clip_fraction"] > 0) add(e, "search-limit");
++    if (disagree > 3.) add(e, "disagreement");
++    // A surface traced along the face of a sheet is dark all over. Only a hole darker than its rim is news.
++    if (dark > std::max(.20, rimDark + .16)) add(e, "dark");
++    if (support < -std::max(5., .5 * spread)) add(e, "trough");
++    if (rimSupport - support > std::max(10., spread)) add(e, "lost-profile");
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c)
++            e.suspect(r, c) = hole(r, c) && (mid(r, c) < std::max(35., .5 * centre) || strength(r, c) < -std::max(12., spread) || delta(r, c) > 3);
++    checkRim(e, p, hidden, ct, step);
++    return e;
++}
++
++Mask unsound(const Points& p, const Mask& hole, const Mask& others, double step)
++{
++    Mask bad(hole.size(), uchar(0));
++    const int h = p.rows - 1, w = p.cols - 1;
++    cv::Mat_<cv::Vec3d> u(h, w), v(h, w);
++    Mask whole(h, w), cells(h, w, uchar(0));
++    for (int r = 0; r < h; ++r)
++        for (int c = 0; c < w; ++c) {
++            const cv::Vec3d &a = p(r, c), &b = p(r, c + 1), &d = p(r + 1, c), &z = p(r + 1, c + 1);
++            u(r, c) = unit((b - a).cross(d - a));
++            v(r, c) = unit((d - z).cross(b - z));
++            whole(r, c) = !others(r, c) && !others(r, c + 1) && !others(r + 1, c) && !others(r + 1, c + 1);
++        }
++    for (int r = 0; r < h; ++r)
++        for (int c = 0; c < w; ++c) {
++            if (u(r, c).dot(v(r, c)) < .5) cells(r, c) = 1;
++            if (c + 1 < w && v(r, c).dot(u(r, c + 1)) < .3) cells(r, c) = cells(r, c + 1) = 1;
++            if (r + 1 < h && v(r, c).dot(u(r + 1, c)) < .3) cells(r, c) = cells(r + 1, c) = 1;
++        }
++    for (int r = 0; r < h; ++r)
++        for (int c = 0; c < w; ++c)
++            if (cells(r, c) && whole(r, c)) bad(r, c) = bad(r, c + 1) = bad(r + 1, c) = bad(r + 1, c + 1) = 1;
++    auto edge = [&](int r, int c, int r1, int c1) {
++        if (others(r, c) || others(r1, c1)) return;
++        const double d = cv::norm(p(r1, c1) - p(r, c)) / step;
++        if (d < .4 || d > 1.8) bad(r, c) = bad(r1, c1) = 1;
++    };
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            if (r + 1 < p.rows) edge(r, c, r + 1, c);
++            if (c + 1 < p.cols) edge(r, c, r, c + 1);
++        }
++    return Mask(bad & hole);
++}
++
++Mask detached(const Mask& write, const Mask& known, int least)
++{
++    Mask cross, out(write.size(), uchar(0));
++    cv::dilate(known, cross, cv::getStructuringElement(cv::MORPH_CROSS, {3, 3}), {-1, -1}, 1, cv::BORDER_CONSTANT, 0);
++    cv::Mat labels;
++    const int n = cv::connectedComponents(write, labels, 4, CV_32S);
++    std::vector<int> contact(std::size_t(n), 0);
++    for (int r = 0; r < write.rows; ++r)
++        for (int c = 0; c < write.cols; ++c)
++            if (write(r, c) && cross(r, c)) ++contact[std::size_t(labels.at<int>(r, c))];
++    for (int r = 0; r < write.rows; ++r)
++        for (int c = 0; c < write.cols; ++c) out(r, c) = write(r, c) && contact[std::size_t(labels.at<int>(r, c))] < least;
++    return out;
++}
++
++Mask turnsBack(const Points& p, const Mask& hole, const Mask& known, int reach)
++{
++    Mask out(hole.size(), uchar(0));
++    for (int axis = 0; axis < 2; ++axis) {
++        const int lines = axis ? p.rows : p.cols, length = axis ? p.cols : p.rows;
++        auto at = [&](int line, int k) { return axis ? cv::Point(k, line) : cv::Point(line, k); };
++        Mask found(lines, length, uchar(0));
++        for (int line = 0; line < lines; ++line)
++            for (int k = 0; k < length; ++k) {
++                if (!hole(at(line, k)) || (k && hole(at(line, k - 1)))) continue;
++                int b = k;
++                while (b < length && hole(at(line, b))) ++b;
++                const int a = k - 1;
++                if (a < 1 || b > length - 2 || !known(at(line, a)) || !known(at(line, b))) continue;
++                int i = a, j = b;
++                while (i > 0 && a - i < reach && known(at(line, i - 1))) --i;
++                while (j < length - 1 && j - b < reach && known(at(line, j + 1))) ++j;
++                if (i == a || j == b) continue;
++                const cv::Vec3d chord = p(at(line, b)) - p(at(line, a));
++                if ((p(at(line, a)) - p(at(line, i))).dot(chord) < 0 || (p(at(line, b)) - p(at(line, j))).dot(-chord) < 0)
++                    for (int q = a + 1; q < b; ++q) found(line, q) = 1;
++            }
++        // Bundles of at least four neighbouring lines, joined across gaps of two.
++        for (int k = 0; k < length; ++k) {
++            std::vector<uchar> f(std::size_t(lines), uchar(0));
++            for (int line = 0; line < lines; ++line) {
++                // A closing with three points: every window of three that holds this line has a found one.
++                bool covered = true;
++                for (int first = line - 2; first <= line; ++first) {
++                    bool any = false;
++                    for (int q = std::max(first, 0); q < std::min(first + 3, lines); ++q) any |= found(q, k) != 0;
++                    covered &= any;
++                }
++                f[std::size_t(line)] = covered;
++            }
++            for (int line = 0; line < lines;) {
++                if (!f[std::size_t(line)]) { ++line; continue; }
++                int end = line;
++                while (end < lines && f[std::size_t(end)]) ++end;
++                if (end - line >= 4)
++                    for (int q = line; q < end; ++q)
++                        if (hole(at(q, k))) out(at(q, k)) = 1;
++                line = end;
++            }
++        }
++    }
++    return out;
++}
++
++}  // namespace vc::core::util::mend
+diff --git a/volume-cartographer/core/src/mend/MendSolve.hpp b/volume-cartographer/core/src/mend/MendSolve.hpp
+new file mode 100644
+index 0000000..aac4a5b
+--- /dev/null
++++ b/volume-cartographer/core/src/mend/MendSolve.hpp
+@@ -0,0 +1,38 @@
++#pragma once
++// One gap: the smooth fill, moved along its normals to follow the CT.
++#include "MendNumerics.hpp"
++
++#include <map>
++#include <set>
++#include <string>
++
++namespace vc::core::util::mend {
++
++struct Estimate {
++    Points points;                 // the whole window, local to the CT box; known points unchanged
++    std::vector<std::string> flags;
++    Mask suspect;                  // filled points with weak support
++    Field support;                 // agreement of the CT across each point with the traced rim, up to 1
++    std::map<std::string, double> metrics;
++    bool has(const std::string& flag) const { return std::find(flags.begin(), flags.end(), flag) != flags.end(); }
++};
++
++// `p` is local to `ct` with any values at the points of `hole`. `others` marks stand-in
++// points of neighbouring gaps: they stay fixed and count as no evidence.
++Estimate solveGap(const Points& p, const Mask& hole, const Mask& others, const Box& ct);
++
++// Fill points in folded or badly stretched cells.
++Mask unsound(const Points& p, const Mask& hole, const Mask& others, double step);
++// Fill points on grid lines whose rim heads away from the other side of the gap.
++Mask turnsBack(const Points& p, const Mask& hole, const Mask& known, int reach = 6);
++
++// Fill points in pieces that touch known points along fewer than `least` points.
++Mask detached(const Mask& write, const Mask& known, int least);
++
++inline constexpr double kSupport = 0.4;  // agreement with the rim that is always enough
++inline constexpr double kOfRim = 0.6;    // on faint scans this share of the rim's own agreement is enough,
++inline constexpr double kLeast = 0.2;    // but never less than this
++int refinement(double step, int missing);
++inline constexpr int kMaxUnknowns = 160000, kMaxWindow = 400000;
++
++}  // namespace vc::core::util::mend
+diff --git a/volume-cartographer/core/src/mend/MendSurface.cpp b/volume-cartographer/core/src/mend/MendSurface.cpp
+new file mode 100644
+index 0000000..ef53517
+--- /dev/null
++++ b/volume-cartographer/core/src/mend/MendSurface.cpp
+@@ -0,0 +1,582 @@
++#include "vc/core/util/MendSurface.hpp"
++
++#include "MendSolve.hpp"
++
++#include <opencv2/imgproc.hpp>
++
++#include <cctype>
++#include <numeric>
++#include <unordered_map>
++
++namespace vc::core::util {
++
++namespace {
++
++using namespace mend;
++
++constexpr int kRim = 4;              // known points around a hole that a solve needs
++constexpr double kReach = 80;        // voxels searched for the next winding
++constexpr double kApart = 400;       // voxels along the grid before a point is another winding
++constexpr double kBehind = 4;        // voxels on the wrong side before a point counts
++constexpr std::int64_t kDense = 200'000'000;  // voxels; larger CT boxes are read only near the surface
++constexpr float kLargest = 16'777'216;        // beyond 2^24 single precision cannot tell neighbouring voxels apart
++
++cv::Rect around(const cv::Rect& r, int n) { return {r.x - n, r.y - n, r.width + 2 * n, r.height + 2 * n}; }
++cv::Rect inside(const cv::Rect& r, const cv::Size& s) { return r & cv::Rect(0, 0, s.width, s.height); }
++
++Points window(const cv::Mat_<cv::Vec3f>& p, const cv::Rect& r)
++{
++    Points out(r.size());
++    for (int y = 0; y < r.height; ++y)
++        for (int x = 0; x < r.width; ++x) out(y, x) = cv::Vec3d(p(r.y + y, r.x + x));
++    return out;
++}
++
++// ---- rim ---------------------------------------------------------------------------
++
++// Points of cells that are folded, sharply bent, or have an edge of unusable length.
++Mask damaged(const cv::Mat_<cv::Vec3f>& p, const Mask& valid, const Mask& where, double step)
++{
++    Mask out(valid.size(), uchar(0));
++    const int h = p.rows - 1, w = p.cols - 1;
++    auto P = [&](int r, int c) { return cv::Vec3d(p(r, c)); };
++    auto whole = [&](int r, int c) { return r >= 0 && c >= 0 && r < h && c < w && valid(r, c) && valid(r, c + 1) && valid(r + 1, c) && valid(r + 1, c + 1); };
++    auto first = [&](int r, int c) { return unit((P(r, c + 1) - P(r, c)).cross(P(r + 1, c) - P(r, c))); };
++    auto second = [&](int r, int c) { return unit((P(r + 1, c) - P(r + 1, c + 1)).cross(P(r, c + 1) - P(r + 1, c + 1))); };
++    auto mark = [&](int r, int c) { out(r, c) = out(r, c + 1) = out(r + 1, c) = out(r + 1, c + 1) = 1; };
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) {
++            if (!where(r, c)) continue;
++            // Every cell this point belongs to, paired with its neighbours on either side.
++            for (int y = r - 2; y <= r; ++y)
++                for (int x = c - 2; x <= c; ++x) {
++                    if (!whole(y, x)) continue;
++                    const auto b = second(y, x);
++                    if (first(y, x).dot(b) <= .35) mark(y, x);
++                    if (whole(y, x + 1) && b.dot(first(y, x + 1)) <= .35) { mark(y, x); mark(y, x + 1); }
++                    if (whole(y + 1, x) && b.dot(first(y + 1, x)) <= .35) { mark(y, x); mark(y + 1, x); }
++                }
++            auto edge = [&](int y, int x) {
++                if (y < 0 || x < 0 || y >= p.rows || x >= p.cols || !valid(r, c) || !valid(y, x)) return;
++                const double d = cv::norm(P(y, x) - P(r, c)) / step;
++                if (d < .5 || d > 1.7) out(r, c) = out(y, x) = 1;
++            };
++            edge(r + 1, c);
++            edge(r, c + 1);
++            edge(r - 1, c);
++            edge(r, c - 1);
++        }
++    return Mask(out & valid);
++}
++
++Mask within(const Mask& valid, double d)
++{
++    const Field f = distance(valid);
++    Mask out(valid.size());
++    for (int r = 0; r < valid.rows; ++r)
++        for (int c = 0; c < valid.cols; ++c) out(r, c) = f(r, c) <= d;
++    return out;
++}
++
++// Opens damaged points within eight points of a hole, and small islands inside holes.
++Mask trimRims(const cv::Mat_<cv::Vec3f>& p, const Mask& valid, double step)
++{
++    const Mask reach = within(valid, 8);
++    Mask now = valid.clone();
++    const cv::Mat three = cv::Mat::ones(3, 3, CV_8U);
++    for (int pass = 0; pass < 3; ++pass) {
++        const Mask close(within(now, 5) & reach);
++        Mask hit(damaged(p, now, close, step) & close);
++        if (!cv::countNonZero(hit)) break;
++        cv::dilate(hit, hit, three);
++        now.setTo(0, hit & reach);
++        // Single-point spurs give no usable rim: keep points that lie in a full 2 x 2 block.
++        Mask blocks(now.size(), uchar(0));
++        for (int r = 0; r + 1 < now.rows; ++r)
++            for (int c = 0; c + 1 < now.cols; ++c)
++                if (now(r, c) && now(r, c + 1) && now(r + 1, c) && now(r + 1, c + 1)) blocks(r, c) = blocks(r, c + 1) = blocks(r + 1, c) = blocks(r + 1, c + 1) = 1;
++        now.setTo(0, reach & (blocks == 0));
++    }
++    cv::Mat labels, stats, centres;
++    cv::connectedComponentsWithStats(now, labels, stats, centres, 4, CV_32S);
++    for (int r = 0; r < now.rows; ++r)
++        for (int c = 0; c < now.cols; ++c)
++            if (now(r, c) && stats.at<int>(labels.at<int>(r, c), cv::CC_STAT_AREA) < 64) now(r, c) = 0;
++    return Mask(valid & (now == 0));
++}
++
++// ---- windings ----------------------------------------------------------------------
++
++// The other windings of the surface. On a rolled sheet a later winding lies on one side
++// of an earlier one everywhere, so offset x grid direction has one usual sign.
++class Walls {
++public:
++    Walls(const cv::Mat_<cv::Vec3f>& p, const Mask& valid, double step) : away_(int(std::ceil(kApart / step)))
++    {
++        if (std::max(p.rows, p.cols) <= away_) return;
++        const int stride = std::max(1, int(std::nearbyint(8 / step)));
++        // Normals from a smoothed patch around each kept point; missing points take the point's place.
++        for (int r = 0; r < p.rows; r += stride)
++            for (int c = 0; c < p.cols; c += stride) {
++                if (!valid(r, c)) continue;
++                cv::Vec3d dr(0, 0, 0), dc(0, 0, 0);
++                const cv::Vec3d q(p(r, c));
++                for (int y = -4; y <= 4; ++y)
++                    for (int x = -4; x <= 4; ++x) {
++                        const int a = r + y, b = c + x;
++                        if (a < 0 || b < 0 || a >= p.rows || b >= p.cols || !valid(a, b)) continue;
++                        const double w = std::exp(-(x * x + y * y) / 8.0);
++                        dr += (cv::Vec3d(p(a, b)) - q) * (w * y);
++                        dc += (cv::Vec3d(p(a, b)) - q) * (w * x);
++                    }
++                bins_[key(q)].push_back(int(at_.size()));
++                at_.push_back(q);
++                normal_.push_back(unit(dc.cross(dr)));
++                grid_.push_back({c, r});
++            }
++        std::vector<double> rows, cols, offsets;
++        std::vector<cv::Point> gaps;
++        const std::size_t every = std::max<std::size_t>(1, at_.size() / 20000);
++        for (std::size_t i = 0; i < at_.size(); i += every) {
++            double offset;
++            cv::Point gap;
++            if (!look(at_[i], grid_[i], cv::Rect(grid_[i], cv::Size(1, 1)), offset, gap)) continue;
++            rows.push_back(std::abs(gap.y));
++            cols.push_back(std::abs(gap.x));
++            offsets.push_back(offset);
++            gaps.push_back(gap);
++        }
++        if (offsets.size() < 200) return;
++        alongRows_ = median(cols) <= median(rows);
++        std::vector<double> side;
++        for (std::size_t i = 0; i < offsets.size(); ++i) {
++            const double s = offsets[i] * sign(gaps[i]);
++            if (std::abs(s) > kBehind) side.push_back(s);
++        }
++        if (side.size() < 200) return;
++        direction_ = median(side) > 0 ? 1 : -1;
++        const auto usual = std::count_if(side.begin(), side.end(), [&](double s) { return s * direction_ > 0; });
++        usable_ = double(usual) >= .9 * double(side.size());
++    }
++    bool usable() const { return usable_; }
++    // Side of the tiles in which filled points share one rule for what is another winding.
++    int tile() const { return std::max(32, away_ / 2); }
++    // `own` bounds the filled points of the tile that holds `grid`.
++    bool behind(const cv::Vec3d& p, cv::Point grid, const cv::Rect& own) const
++    {
++        double offset;
++        cv::Point gap;
++        return look(p, grid, own, offset, gap) && offset * sign(gap) * direction_ < -kBehind;
++    }
++
++private:
++    static constexpr double kBin = 40;
++    static std::int64_t key(int x, int y, int z) { return (std::int64_t(z) << 42) ^ (std::int64_t(y) << 21) ^ x; }
++    static std::int64_t key(const cv::Vec3d& p) { return key(int(p[0] / kBin), int(p[1] / kBin), int(p[2] / kBin)); }
++    double sign(cv::Point gap) const { const int g = alongRows_ ? gap.y : gap.x; return g > 0 ? 1 : g < 0 ? -1 : 0; }
++    // The nearest point of another winding: one far along the grid from all of `own`.
++    bool look(const cv::Vec3d& p, cv::Point grid, const cv::Rect& own, double& offset, cv::Point& gap) const
++    {
++        double best = kReach * kReach;
++        int who = -1;
++        const int x = int(p[0] / kBin), y = int(p[1] / kBin), z = int(p[2] / kBin);
++        for (int a = z - 2; a <= z + 2; ++a)
++            for (int b = y - 2; b <= y + 2; ++b)
++                for (int c = x - 2; c <= x + 2; ++c) {
++                    if (a < 0 || b < 0 || c < 0) continue;
++                    const auto bin = bins_.find(key(c, b, a));
++                    if (bin == bins_.end()) continue;
++                    for (const int i : bin->second) {
++                        const cv::Point g = grid_[std::size_t(i)];
++                        if (g.y >= own.y - away_ && g.y < own.br().y + away_ && g.x >= own.x - away_ && g.x < own.br().x + away_) continue;
++                        const cv::Vec3d d = p - at_[std::size_t(i)];
++                        const double q = d.dot(d);
++                        if (q < best) { best = q; who = i; }
++                    }
++                }
++        if (who < 0) return false;
++        offset = (p - at_[std::size_t(who)]).dot(normal_[std::size_t(who)]);
++        gap = grid - grid_[std::size_t(who)];
++        return true;
++    }
++
++    int away_;
++    bool usable_ = false, alongRows_ = true;
++    double direction_ = 1;
++    std::vector<cv::Vec3d> at_, normal_;
++    std::vector<cv::Point> grid_;
++    std::unordered_map<std::int64_t, std::vector<int>> bins_;
++};
++
++// ---- holes -------------------------------------------------------------------------
++
++struct Hole {
++    cv::Rect box;
++    int area = 0;
++    int label = 0;
++};
++
++// Holes with fewer than kRim points between them are filled as one. `labels` holds the
++// joined label of every missing point; background and holes too near the edge keep theirs.
++std::vector<Hole> findHoles(const Mask& missing, cv::Mat_<int>& labels, std::vector<uchar>& open)
++{
++    cv::Mat raw, stats, centres;
++    const int n = cv::connectedComponentsWithStats(missing, raw, stats, centres, 8, CV_32S);
++    open.assign(std::size_t(n), 0);
++    for (int k = 1; k < n; ++k) {
++        const int* s = stats.ptr<int>(k);
++        open[std::size_t(k)] = s[cv::CC_STAT_LEFT] < kRim || s[cv::CC_STAT_TOP] < kRim ||
++                               s[cv::CC_STAT_LEFT] + s[cv::CC_STAT_WIDTH] > missing.cols - kRim ||
++                               s[cv::CC_STAT_TOP] + s[cv::CC_STAT_HEIGHT] > missing.rows - kRim;
++    }
++    Mask closed(missing.size(), uchar(0));
++    for (int r = 0; r < missing.rows; ++r)
++        for (int c = 0; c < missing.cols; ++c) closed(r, c) = missing(r, c) && !open[std::size_t(raw.at<int>(r, c))];
++    Mask wide;
++    cv::dilate(closed, wide, cv::Mat::ones(kRim, kRim, CV_8U), {-1, -1}, 1, cv::BORDER_CONSTANT, 0);
++    cv::Mat joined;
++    cv::connectedComponents(wide, joined, 8, CV_32S);
++    std::vector<int> lowest(std::size_t(n), 0);
++    std::iota(lowest.begin(), lowest.end(), 0);
++    std::unordered_map<int, int> first;
++    for (int r = 0; r < missing.rows; ++r)
++        for (int c = 0; c < missing.cols; ++c) {
++            if (!closed(r, c)) continue;
++            const int k = raw.at<int>(r, c);
++            auto [it, fresh] = first.try_emplace(joined.at<int>(r, c), k);
++            if (!fresh) it->second = std::min(it->second, k);
++        }
++    for (int r = 0; r < missing.rows; ++r)
++        for (int c = 0; c < missing.cols; ++c)
++            if (closed(r, c)) lowest[std::size_t(raw.at<int>(r, c))] = first[joined.at<int>(r, c)];
++    labels.create(missing.size());
++    std::map<int, Hole> holes;
++    for (int r = 0; r < missing.rows; ++r)
++        for (int c = 0; c < missing.cols; ++c) {
++            const int k = lowest[std::size_t(raw.at<int>(r, c))];
++            labels(r, c) = k;
++            if (!k) continue;
++            auto& h = holes[k];
++            h.label = k;
++            h.box = h.area++ ? h.box | cv::Rect(c, r, 1, 1) : cv::Rect(c, r, 1, 1);
++        }
++    std::vector<Hole> out;
++    for (auto& [k, h] : holes) out.push_back(h);
++    return out;
++}
++
++// The CT of one solve. Boxes far larger than the band around the surface are read and held in blocks.
++struct Scan {
++    std::vector<std::uint8_t> voxels;
++    Blocks blocks;
++};
++
++void readBox(const Points& p, const Mask& hole, Box& box, Scan& scan, const std::array<std::int64_t, 3>& lo, const MendReadCt& readCt)
++{
++    const std::array<std::int64_t, 3> size{box.size[0], box.size[1], box.size[2]};
++    if (double(size[0]) * double(size[1]) * double(size[2]) <= double(kDense)) {
++        scan.voxels.resize(std::size_t(size[0] * size[1] * size[2]));
++        readCt(lo, size, scan.voxels.data());
++        box.voxels = scan.voxels.data();
++        return;
++    }
++    constexpr std::int64_t side = Blocks::kSide;
++    const Points base = interpolate(p, hole), n = normals(base, 2.);
++    std::set<std::array<std::int64_t, 3>> wanted;
++    for (int r = 0; r < base.rows; ++r)
++        for (int c = 0; c < base.cols; ++c)
++            for (int t = -60; t <= 60; t += 12)
++                for (int corner = 0; corner < 8; ++corner) {
++                    std::array<std::int64_t, 3> k;
++                    bool in = true;
++                    for (int a = 0; a < 3; ++a) {
++                        const double q = base(r, c)[a] + n(r, c)[a] * t + ((corner >> a) & 1 ? 12 : -12);
++                        in = in && q >= 0 && q < double(size[std::size_t(a)]);
++                        if (in) k[std::size_t(a)] = std::int64_t(std::floor((q + double(lo[std::size_t(a)])) / double(side)));
++                    }
++                    if (in) wanted.insert(k);
++                }
++    // Checked before the first block is read or allocated. Four more blocks are kept free for the
++    // one being read, as in the Python version.
++    if (std::int64_t(wanted.size() + 4) * Blocks::kBytes > kMendMaxScanBytes) throw std::runtime_error("needs more than 2 GiB of scan at once");
++    scan.blocks.lo = lo;
++    std::vector<std::uint8_t> part;
++    for (const auto& k : wanted) {
++        std::array<std::int64_t, 3> a, s;
++        for (std::size_t i = 0; i < 3; ++i) {
++            a[i] = std::max(lo[i], k[i] * side);
++            s[i] = std::min(lo[i] + size[i], (k[i] + 1) * side) - a[i];
++        }
++        part.resize(std::size_t(s[0] * s[1] * s[2]));
++        readCt(a, s, part.data());
++        auto& block = scan.blocks.held[Blocks::key(k[0], k[1], k[2])];
++        block.assign(std::size_t(Blocks::kBytes), 0);
++        for (std::int64_t z = 0; z < s[2]; ++z)
++            for (std::int64_t y = 0; y < s[1]; ++y)
++                std::copy_n(part.data() + (z * s[1] + y) * s[0], s[0],
++                            block.data() + ((a[2] + z - k[2] * side) * side + (a[1] + y - k[1] * side)) * side + (a[0] - k[0] * side));
++    }
++    box.blocks = &scan.blocks;
++}
++
++// An address after its "://", split into the user name with its "@", the part to show, and the query.
++struct Address { std::string user, shown, query; };
++
++Address split(const std::string& rest)
++{
++    const auto host = std::min(rest.find_first_of("/?#"), rest.size());
++    auto at = rest.rfind('@', host);
++    // A password may hold any of these marks. Then what looks like a port is not a number.
++    if (const auto colon = rest.find(':'); at == std::string::npos && colon < host &&
++        rest.substr(colon + 1, host - colon - 1).find_first_not_of("0123456789") != std::string::npos)
++        at = rest.rfind('@');
++    const auto from = at == std::string::npos ? 0 : at + 1;
++    const auto end = std::min(rest.find_first_of("?#", from), rest.size());
++    return {rest.substr(0, from), rest.substr(from, end - from), rest.substr(end)};
++}
++
++void replaceAll(std::string& text, const std::string& what, const std::string& with)
++{
++    if (what.empty()) return;
++    for (std::size_t i = 0; (i = text.find(what, i)) != std::string::npos; i += with.size()) text.replace(i, what.size(), with);
++}
++
++// The end of the first "HTTP 403" that is a whole word and follows a colon, or npos.
++std::size_t statusEnd(const std::string& text)
++{
++    const std::string mark = ": HTTP ";
++    for (std::size_t i = 0; (i = text.find(mark, i)) != std::string::npos;) {
++        i += mark.size();
++        const auto end = std::min(text.find_first_not_of("0123456789", i), text.size());
++        if (end == i + 3 && (end == text.size() || !std::isalnum(static_cast<unsigned char>(text[end])))) return end;
++    }
++    return std::string::npos;
++}
++
++}  // namespace
++
++std::string mendVolumeLabel(const std::string& location)
++{
++    const auto scheme = location.find("://");
++    const std::string kind = scheme == std::string::npos ? "" : location.substr(0, scheme);
++    if (kind == "http" || kind == "https" || kind.rfind("s3", 0) == 0) {
++        std::string rest = split(location.substr(scheme + 3)).shown;
++        while (!rest.empty() && rest.back() == '/') rest.pop_back();
++        return kind + "://" + rest;
++    }
++    // Anything else can name folders of a private machine: keep the last part.
++    std::string rest = scheme == std::string::npos ? location : location.substr(scheme + 3);
++    if (scheme != std::string::npos) rest.resize(std::min(rest.find_first_of("?#"), rest.size()));
++    while (!rest.empty() && (rest.back() == '/' || rest.back() == '\\')) rest.pop_back();
++    const auto cut = rest.find_last_of("/\\");
++    return cut == std::string::npos ? rest : rest.substr(cut + 1);
++}
++
++std::string mendPublicText(std::string text, const std::string& location)
++{
++    // One line, without what a server sent along: storage servers repeat keys and signatures in it.
++    if (const auto end = statusEnd(text); end != std::string::npos) text.resize(end);
++    for (std::size_t i = 0; i < text.size(); ++i)
++        if (text[i] == '\n' || text[i] == '\r' ||
++            (text[i] == '<' && i + 1 < text.size() && (text[i + 1] == '?' || text[i + 1] == '!' || std::isalpha(static_cast<unsigned char>(text[i + 1]))))) {
++            text.resize(i);
++            text.erase(text.find_last_not_of(" :\t") + 1);
++        }
++    if (const auto scheme = location.find("://"); scheme != std::string::npos) {
++        const auto hidden = split(location.substr(scheme + 3));
++        for (const auto& secret : {hidden.query, hidden.query.substr(std::min<std::size_t>(1, hidden.query.size())), hidden.user})
++            if (secret.size() > 3) replaceAll(text, secret, "");
++    }
++    for (std::size_t i = 0; (i = text.find("://", i)) != std::string::npos;) {
++        i += 3;
++        const auto end = std::min(text.find_first_of(" \t\r\n\"'<>", i), text.size());
++        const auto shown = split(text.substr(i, end - i)).shown;
++        text.replace(i, end - i, shown);
++        i += shown.size();
++    }
++    return text;
++}
++
++std::string mendReadFailure(const std::string& error, const std::string& location)
++{
++    const auto end = statusEnd(error);
++    return mendVolumeLabel(location) + (end == std::string::npos ? "" : ": HTTP " + error.substr(end - 3, 3));
++}
++
++MendReport mendSurface(cv::Mat_<cv::Vec3f>& points, const std::array<std::int64_t, 3>& shape, const MendReadCt& readCt,
++                       const MendOptions& options, const cv::Mat_<uchar>& excluded)
++{
++    if (points.empty()) throw std::invalid_argument("The surface has no points");
++    if (!excluded.empty() && excluded.size() != points.size()) throw std::invalid_argument("The exclusion mask does not match the grid");
++    MendReport report;
++    report.filled = cv::Mat_<uchar>(points.size(), uchar(0));
++    report.review = cv::Mat_<uchar>(points.size(), uchar(0));
++
++    Mask valid(points.size());
++    for (int r = 0; r < points.rows; ++r)
++        for (int c = 0; c < points.cols; ++c) {
++            const auto& p = points(r, c);
++            if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) && std::max({p[0], p[1], p[2]}) >= kLargest)
++                throw std::invalid_argument("The surface has coordinates far outside any scan");
++            valid(r, c) = std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) && p[0] >= 0 && p[1] >= 0 && p[2] >= 0;
++        }
++    const Mask traced = valid.clone();
++    std::vector<double> lengths;
++    for (int r = 0; r < points.rows; ++r)
++        for (int c = 0; c < points.cols; ++c) {
++            if (!valid(r, c)) continue;
++            if (r + 1 < points.rows && valid(r + 1, c)) lengths.push_back(cv::norm(points(r + 1, c) - points(r, c)));
++            if (c + 1 < points.cols && valid(r, c + 1)) lengths.push_back(cv::norm(points(r, c + 1) - points(r, c)));
++        }
++    const double step = median(std::move(lengths));
++    if (!(step >= .5 && step <= 24)) throw std::invalid_argument("The grid needs 0.5 to 24 voxels between points");
++    Mask trimmed(points.size(), uchar(0));
++    if (options.trimRim) {
++        trimmed = trimRims(points, valid, step);
++        valid.setTo(0, trimmed);
++    }
++    const Mask missing(valid == 0);
++
++    std::vector<uchar> open;
++    cv::Mat_<int> labels;
++    const auto holes = findHoles(missing, labels, open);
++    std::set<int> wanted;
++    for (const auto& q : options.at) {
++        if (!cv::Rect({0, 0}, points.size()).contains(q) || !missing(q)) throw std::invalid_argument("A requested point is not in a hole");
++        wanted.insert(labels(q));
++    }
++    std::optional<Walls> walls;
++    if (options.checkWindings) {
++        walls.emplace(points, valid, step);
++        report.windingsChecked = walls->usable();
++    }
++    // All fills are computed from traced points and written together, so no fill supports another.
++    cv::Mat_<cv::Vec3f> result = points.clone();
++    for (const auto& hole : holes) {
++        if (!wanted.empty() && !wanted.count(hole.label)) continue;
++        MendGap gap{hole.box, hole.area, 0, 0, "", {}};
++        const cv::Rect region = around(hole.box, kRim);
++        try {
++            if (open[std::size_t(hole.label)]) throw std::runtime_error("touches the edge of the surface");
++            if (hole.area < options.minPoints) throw std::runtime_error("smaller than the requested size");
++            Mask m(region.size()), others(region.size()), known(region.size());
++            for (int r = 0; r < region.height; ++r)
++                for (int c = 0; c < region.width; ++c) {
++                    const int k = labels(region.y + r, region.x + c);
++                    m(r, c) = k == hole.label;
++                    others(r, c) = k && k != hole.label;
++                    known(r, c) = !k;
++                }
++            if (!excluded.empty() && cv::countNonZero(excluded(region) & m)) throw std::runtime_error("switched off on purpose");
++            Mask rim;
++            cv::dilate(m, rim, cv::Mat::ones(2 * kRim + 1, 2 * kRim + 1, CV_8U), {-1, -1}, 1, cv::BORDER_CONSTANT, 0);
++            if (cv::countNonZero(rim & others)) throw std::runtime_error("no clean rim next to open background");
++            const int f = refinement(step, hole.area);
++            if (double(hole.area) * f * f > kMaxUnknowns || double(region.area()) * f * f > kMaxWindow) throw std::runtime_error("too large for one solve");
++
++            Points p = window(result, region);
++            for (int r = 0; r < p.rows; ++r)
++                for (int c = 0; c < p.cols; ++c)
++                    p(r, c) = known(r, c) ? cv::Vec3d(points(region.y + r, region.x + c)) : cv::Vec3d(0, 0, 0);
++            if (cv::countNonZero(others)) {
++                const Points stand(bridge(p, Mask(m | others)));
++                for (int r = 0; r < p.rows; ++r)
++                    for (int c = 0; c < p.cols; ++c)
++                        if (others(r, c)) p(r, c) = cv::Vec3d(cv::Vec3f(stand(r, c)));
++            }
++            cv::Vec3d least(1e30, 1e30, 1e30), most(-1e30, -1e30, -1e30);
++            for (int r = 0; r < p.rows; ++r)
++                for (int c = 0; c < p.cols; ++c)
++                    if (known(r, c))
++                        for (int k = 0; k < 3; ++k) { least[k] = std::min(least[k], p(r, c)[k]); most[k] = std::max(most[k], p(r, c)[k]); }
++            Box box;
++            std::array<std::int64_t, 3> lo;
++            for (std::size_t k = 0; k < 3; ++k) {
++                if (std::floor(least[int(k)]) < 21 || std::ceil(most[int(k)]) + 22 > double(shape[k])) throw std::runtime_error("too close to the edge of the scan");
++                lo[k] = std::int64_t(std::floor(least[int(k)])) - 21;
++                const std::int64_t hi = std::int64_t(std::ceil(most[int(k)])) + 22;
++                box.size[k] = int(hi - lo[k]);
++                box.origin[int(k)] = double(lo[k]);
++            }
++            for (auto& q : p) q -= box.origin;
++            Scan scan;
++            readBox(p, m, box, scan, lo, readCt);
++            Estimate e = solveGap(p, m, others, box);
++
++            Mask behind(m.size(), uchar(0));
++            int wrong = 0;
++            if (walls && walls->usable()) {
++                const int tile = walls->tile();
++                for (int top = 0; top < p.rows; top += tile)
++                    for (int left = 0; left < p.cols; left += tile) {
++                        const cv::Rect part = cv::Rect(left, top, tile, tile) & cv::Rect(0, 0, p.cols, p.rows);
++                        cv::Rect own = cv::boundingRect(m(part));
++                        if (own.empty()) continue;
++                        own += part.tl() + region.tl();
++                        for (int r = part.y; r < part.br().y; ++r)
++                            for (int c = part.x; c < part.br().x; ++c)
++                                if (m(r, c) && walls->behind(e.points(r, c) + box.origin, {region.x + c, region.y + r}, own)) { behind(r, c) = 1; ++wrong; }
++                    }
++            }
++            const bool crosses = wrong >= std::max(4., .005 * hole.area);
++            Mask back = turnsBack(p, m, known), write = m.clone();
++            auto leave = [&](const Mask& where, const char* why) {
++                const int n = cv::countNonZero(where & m);
++                if (!n) return;
++                write.setTo(0, where);
++                gap.notes.push_back(std::string(why) + " (" + std::to_string(n) + ")");
++            };
++            const cv::Mat five = cv::Mat::ones(5, 5, CV_8U), three = cv::Mat::ones(3, 3, CV_8U);
++            cv::dilate(back, back, five, {-1, -1}, 1, cv::BORDER_CONSTANT, 0);
++            leave(back, "left open: the sheet turns back at the rim");
++            if (crosses) {
++                cv::dilate(behind, behind, five, {-1, -1}, 1, cv::BORDER_CONSTANT, 0);
++                leave(behind, "left open: behind the next winding");
++            }
++            if (e.has("distortion")) leave(unsound(e.points, m, others, step), "left open: folded or stretched cells");
++            if (!e.support.empty()) {
++                const double enough = std::min(kSupport, std::max(kLeast, kOfRim * cv::mean(e.support, known)[0]));
++                leave(Mask(e.support < enough), "left open: no sheet like the rim in the scan");
++            }
++            if (cv::countNonZero(write) < hole.area) {
++                // No slivers, and nothing that hangs loose from the traced surface.
++                Mask kept;
++                cv::morphologyEx(write | known, kept, cv::MORPH_OPEN, three, {-1, -1}, 1, cv::BORDER_CONSTANT, 0);
++                write &= kept;
++                write.setTo(0, detached(write, known, std::min(8, hole.area)));
++            }
++            if (2 * (hole.area - cv::countNonZero(write)) > hole.area) throw std::runtime_error("less than half of the fill is sound");
++            for (const char* hard : {"short-volume", "degenerate", "oversize", "narrow-rim", "severe-irregularity", "outside-crop"})
++                if (e.has(hard)) throw std::runtime_error(hard);
++            for (const auto& flag : e.flags)
++                if (flag != "distortion") gap.notes.push_back(flag);
++            if (!options.fillUncertain && !gap.notes.empty()) throw std::runtime_error("uncertain");
++            for (int r = 0; r < p.rows; ++r)
++                for (int c = 0; c < p.cols; ++c) {
++                    if (!write(r, c)) continue;
++                    const cv::Point q(region.x + c, region.y + r);
++                    result(q) = cv::Vec3f(e.points(r, c) + box.origin);
++                    report.filled(q) = 255;
++                    if (e.suspect(r, c)) report.review(q) = 255;
++                    report.replaced += trimmed(q) != 0;
++                    ++gap.filled;
++                }
++            report.points += gap.filled;
++        } catch (const std::runtime_error& problem) {
++            gap.skipped = problem.what();
++        } catch (const std::bad_alloc&) {
++            gap.skipped = "not enough memory for this hole";
++        }
++        // Counted from what was written, whatever the reason, so the three numbers always add up.
++        gap.leftOpen = gap.missing - gap.filled;
++        report.gaps.push_back(std::move(gap));
++    }
++    // Everything traced that no fill replaced is as it was.
++    for (int r = 0; r < points.rows; ++r)
++        for (int c = 0; c < points.cols; ++c)
++            if (!report.filled(r, c)) result(r, c) = points(r, c);
++    points = result;
++    return report;
++}
++
++}  // namespace vc::core::util
+diff --git a/volume-cartographer/core/test/CMakeLists.txt b/volume-cartographer/core/test/CMakeLists.txt
+index 0d32269..893ad01 100644
+--- a/volume-cartographer/core/test/CMakeLists.txt
++++ b/volume-cartographer/core/test/CMakeLists.txt
+@@ -343,6 +343,7 @@ vc_add_test(NAME test_post_process SOURCES test_post_process.cpp
+ vc_add_test(NAME test_surface_meshing)
+ vc_add_test(NAME test_mesh_scale_convention)
+ vc_add_test(NAME test_inpaint_surface LIBS doctest::doctest vc_inpaint)
++vc_add_test(NAME test_mend_surface LIBS doctest::doctest vc_mending)
+ 
+ # These spawn the built command-line tools, so they only exist in
+ # configurations that build the apps -- the test shards configure with
+@@ -381,9 +382,9 @@ if(VC_BUILD_APPS)
+     if(TARGET flatboi)
+         add_dependencies(test_tool_store_modes flatboi)
+     endif()
+-    add_dependencies(test_tool_store_modes vc_tifxyz2obj vc_render_tifxyz vc_obj2tifxyz vc_obj2tifxyz_legacy   vc_objrefine  vc_grow_seg_from_segments)
++    add_dependencies(test_tool_store_modes vc_tifxyz2obj vc_render_tifxyz vc_obj2tifxyz vc_obj2tifxyz_legacy   vc_objrefine vc_mend vc_grow_seg_from_segments)
+     set_tests_properties(test_tool_store_modes PROPERTIES
+-        ENVIRONMENT "$<$<TARGET_EXISTS:flatboi>:VC_FLATBOI_BIN=$<TARGET_FILE:flatboi>;>VC_TIFXYZ2OBJ_BIN=$<TARGET_FILE:vc_tifxyz2obj>;VC_RENDER_TIFXYZ_BIN=$<TARGET_FILE:vc_render_tifxyz>;VC_OBJ2TIFXYZ_BIN=$<TARGET_FILE:vc_obj2tifxyz>;VC_OBJ2TIFXYZ_LEGACY_BIN=$<TARGET_FILE:vc_obj2tifxyz_legacy>;VC_OBJREFINE_BIN=$<TARGET_FILE:vc_objrefine>;VC_GROW_SEG_FROM_SEGMENTS_BIN=$<TARGET_FILE:vc_grow_seg_from_segments>")
++        ENVIRONMENT "$<$<TARGET_EXISTS:flatboi>:VC_FLATBOI_BIN=$<TARGET_FILE:flatboi>;>VC_TIFXYZ2OBJ_BIN=$<TARGET_FILE:vc_tifxyz2obj>;VC_RENDER_TIFXYZ_BIN=$<TARGET_FILE:vc_render_tifxyz>;VC_OBJ2TIFXYZ_BIN=$<TARGET_FILE:vc_obj2tifxyz>;VC_OBJ2TIFXYZ_LEGACY_BIN=$<TARGET_FILE:vc_obj2tifxyz_legacy>;VC_OBJREFINE_BIN=$<TARGET_FILE:vc_objrefine>;VC_MEND_BIN=$<TARGET_FILE:vc_mend>;VC_GROW_SEG_FROM_SEGMENTS_BIN=$<TARGET_FILE:vc_grow_seg_from_segments>")
+ endif()
+ 
+ # Sanitizer canaries: one exe, one subcommand per sanitizer. Each canary
+diff --git a/volume-cartographer/core/test/test_mend_surface.cpp b/volume-cartographer/core/test/test_mend_surface.cpp
+new file mode 100644
+index 0000000..b679f4c
+--- /dev/null
++++ b/volume-cartographer/core/test/test_mend_surface.cpp
+@@ -0,0 +1,262 @@
++// mendSurface (MendSurface.hpp) on an invented scan of one or more waved sheets.
++// The golden positions come from the reference implementation
++// (https://github.com/snesan821/mend, tests/test_fill.py builds the same scan).
++
++#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
++#include <doctest/doctest.h>
++
++#include "vc/core/util/MendSurface.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <vector>
++
++using vc::core::util::MendOptions;
++using vc::core::util::mendSurface;
++
++namespace {
++
++double height(double x, double y) { return 60 + 6 * std::sin(x / 40) * std::cos(y / 50); }
++
++struct Scan {
++    std::array<std::int64_t, 3> shape{240, 240, 120};
++    std::vector<std::uint8_t> v;
++    Scan() : v(std::size_t(240 * 240 * 120))
++    {
++        for (int z = 0; z < 120; ++z)
++            for (int y = 0; y < 240; ++y)
++                for (int x = 0; x < 240; ++x) {
++                    const double d = (z - height(x, y)) / 2.2;
++                    v[std::size_t((z * 240 + y) * 240 + x)] = std::uint8_t(std::floor(std::clamp(30 + 150 * std::exp(-.5 * d * d), 0., 255.)));
++                }
++    }
++    void operator()(const std::array<std::int64_t, 3>& lo, const std::array<std::int64_t, 3>& size, std::uint8_t* out) const
++    {
++        for (std::int64_t z = 0; z < size[2]; ++z)
++            for (std::int64_t y = 0; y < size[1]; ++y)
++                for (std::int64_t x = 0; x < size[0]; ++x) *out++ = v[std::size_t(((lo[2] + z) * 240 + lo[1] + y) * 240 + lo[0] + x)];
++    }
++};
++
++const Scan& scan()
++{
++    static const Scan s;
++    return s;
++}
++
++cv::Mat_<cv::Vec3f> sheet()
++{
++    cv::Mat_<cv::Vec3f> p(44, 44);
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c) p(r, c) = {float(32 + 4 * c), float(32 + 4 * r), float(height(32 + 4 * c, 32 + 4 * r))};
++    return p;
++}
++
++void open(cv::Mat_<cv::Vec3f>& p, cv::Rect r) { p(r).setTo(cv::Vec3f(-1, -1, -1)); }
++
++}  // namespace
++
++TEST_CASE("fills like the reference implementation and moves nothing else")
++{
++    auto p = sheet();
++    open(p, {12, 14, 16, 16});
++    open(p, {16, 30, 4, 3});
++    open(p, {36, 36, 2, 2});
++    const auto before = p.clone();
++    const auto report = mendSurface(p, scan().shape, std::cref(scan()));
++    CHECK(report.points == 272);
++    REQUIRE(report.gaps.size() == 2);  // the first two holes touch and are filled as one
++    CHECK(report.gaps[0].filled == 268);
++    CHECK(report.gaps[0].leftOpen == 0);
++    struct { int r, c; float x, y, z; } golden[] = {
++        {14, 12, 79.9999f, 87.9990f, 58.9745f},  {18, 20, 111.9982f, 104.0078f, 59.0419f}, {22, 20, 112.0073f, 120.0143f, 58.5514f},
++        {26, 24, 128.0040f, 136.0113f, 60.3277f}, {29, 27, 140.0013f, 148.0006f, 62.0702f}, {31, 17, 100.0023f, 156.0003f, 56.4128f},
++        {37, 37, 179.9998f, 180.0002f, 65.2595f}};
++    for (const auto& g : golden) CHECK(cv::norm(p(g.r, g.c) - cv::Vec3f(g.x, g.y, g.z)) < 1e-3);
++    for (int r = 0; r < p.rows; ++r)
++        for (int c = 0; c < p.cols; ++c)
++            if (!report.filled(r, c)) REQUIRE(p(r, c) == before(r, c));
++}
++
++TEST_CASE("replaces a folded rim point only when asked to")
++{
++    auto p = sheet();
++    open(p, {12, 14, 12, 12});
++    p(13, 16) = p(13, 14);
++    auto kept = p.clone();
++    const auto trimmed = mendSurface(p, scan().shape, std::cref(scan()));
++    CHECK(trimmed.replaced > 0);
++    CHECK(cv::norm(p(13, 16) - sheet()(13, 16)) < 1);
++    MendOptions options;
++    options.trimRim = false;
++    const auto point = kept(13, 16);
++    CHECK(mendSurface(kept, scan().shape, std::cref(scan()), options).replaced == 0);
++    CHECK(kept(13, 16) == point);
++}
++
++TEST_CASE("leaves a hole open where the sheet turns back at the rim")
++{
++    auto p = sheet();
++    // Rows 8 to 13 run back over rows 8 to 3, so the rim above the hole heads away from it.
++    for (int r = 8; r < 14; ++r)
++        for (int c = 0; c < p.cols; ++c) p(r, c)[1] = 64 - 4 * float(r - 8);
++    open(p, {12, 14, 16, 12});
++    const auto before = p.clone();
++    MendOptions options;
++    options.trimRim = false;
++    const auto report = mendSurface(p, scan().shape, std::cref(scan()), options);
++    REQUIRE(report.gaps.size() == 1);
++    CHECK(report.points == 0);
++    CHECK(!report.gaps[0].skipped.empty());
++    CHECK(std::any_of(report.gaps[0].notes.begin(), report.gaps[0].notes.end(), [](const auto& n) { return n.find("turns back") != std::string::npos; }));
++    CHECK(cv::norm(p, before, cv::NORM_INF) == 0);
++}
++
++TEST_CASE("never fills excluded cells, the edge, or an empty scan")
++{
++    auto p = sheet();
++    open(p, {12, 14, 8, 8});
++    open(p, {0, 30, 6, 6});
++    cv::Mat_<uchar> excluded(p.size(), uchar(0));
++    excluded(17, 15) = 1;
++    const auto before = p.clone();
++    const auto report = mendSurface(p, scan().shape, std::cref(scan()), {}, excluded);
++    CHECK(report.points == 0);
++    CHECK(report.gaps.size() == 2);
++    for (const auto& g : report.gaps) {
++        CHECK(!g.skipped.empty());
++        CHECK(g.missing == g.filled + g.leftOpen);
++        CHECK(g.leftOpen > 0);
++    }
++    const auto empty = [](const auto&, const auto& size, std::uint8_t* out) { std::fill_n(out, size[0] * size[1] * size[2], std::uint8_t(0)); };
++    CHECK(mendSurface(p, scan().shape, empty).points == 0);
++    CHECK(cv::norm(p, before, cv::NORM_INF) == 0);
++}
++
++TEST_CASE("missing is always filled plus left open")
++{
++    auto p = sheet();
++    open(p, {12, 14, 16, 16});
++    open(p, {0, 0, 5, 5});
++    open(p, {30, 2, 3, 3});
++    const auto report = mendSurface(p, scan().shape, std::cref(scan()));
++    REQUIRE(report.gaps.size() == 3);
++    int filled = 0;
++    for (const auto& g : report.gaps) {
++        CHECK(g.missing == g.filled + g.leftOpen);
++        filled += g.filled;
++    }
++    CHECK(filled == report.points);
++    CHECK(report.gaps[0].leftOpen == 25);
++}
++
++TEST_CASE("a large box is read near the surface only and gives the same fill")
++{
++    // One sheet tilted through space: x and y advance by 8 voxels, z by 4 for each of them.
++    auto grid = [](int n) {
++        cv::Mat_<cv::Vec3f> p(n, n);
++        for (int r = 0; r < n; ++r)
++            for (int c = 0; c < n; ++c) p(r, c) = {float(256 + 8 * c), float(256 + 8 * r), float(256 + 4 * (r + c))};
++        return p;
++    };
++    const std::array<std::int64_t, 3> shape{4000, 4000, 4000};
++    std::int64_t most = 0, total = 0;
++    auto read = [&](const std::array<std::int64_t, 3>& lo, const std::array<std::int64_t, 3>& size, std::uint8_t* out) {
++        most = std::max(most, size[0] * size[1] * size[2]);
++        total += size[0] * size[1] * size[2];
++        for (std::int64_t z = lo[2]; z < lo[2] + size[2]; ++z)
++            for (std::int64_t y = lo[1]; y < lo[1] + size[1]; ++y)
++                for (std::int64_t x = lo[0]; x < lo[0] + size[0]; ++x) {
++                    const double d = (double(z) - .5 * double(x + y)) / 1.2247 / 2.2;
++                    *out++ = std::uint8_t(30 + 150 * std::exp(-.5 * d * d));
++                }
++    };
++    auto p = grid(100);
++    const auto truth = p.clone();
++    open(p, {10, 10, 80, 80});
++    const auto report = mendSurface(p, shape, read);
++    REQUIRE(report.gaps.size() == 1);
++    CHECK(most <= 128 * 128 * 128);
++    MESSAGE("voxels read: " << total);
++    CHECK(total < 300'000'000);  // of a box of 403,583,419 voxels
++    CHECK(report.gaps[0].filled == 6400);
++    CHECK(cv::norm(p, truth, cv::NORM_INF) < 1);
++}
++
++TEST_CASE("a hole that needs more scan than the cap stays open, and nothing is read for it")
++{
++    // Neighbouring points jump by thousands of voxels, so the surface runs through far more than 1024
++    // blocks, or with 383 jumps through exactly 1024, which leave no room for the one being read.
++    for (const int jumps : {1800, 383}) {
++        cv::Mat_<cv::Vec3f> p(60, 60);
++        for (int r = 0; r < p.rows; ++r)
++            for (int c = 0; c < p.cols; ++c) p(r, c) = {float(500 + 20 * c), float(500 + 20 * r), 5000.f};
++        for (int k = 0; k < jumps; ++k) {
++            const int r = (k * 37) % 60, c = (k * 53 + k / 60) % 60;
++            p(r, c) = {float(100 + (k * 7919) % 9000), float(100 + (k * 6101) % 9000), float(100 + (k * 4801) % 9000)};
++        }
++        for (int r = 0; r < p.rows; ++r)
++            for (int c = 0; c < p.cols; ++c)
++                if (r < 8 || c < 8 || r > 51 || c > 51) p(r, c) = {float(500 + 20 * c), float(500 + 20 * r), 5000.f};
++        open(p, {28, 28, 6, 6});
++        open(p, {10, 10, 1, 1});
++        open(p, {48, 48, 1, 1});
++        for (int k = 11; k < 48; ++k) open(p, {k, k, 1, 1});  // one diagonal hole, so that its rim takes in the whole middle
++        int reads = 0;
++        auto read = [&](const auto&, const auto& size, std::uint8_t* out) {
++            ++reads;
++            std::fill_n(out, size[0] * size[1] * size[2], std::uint8_t(0));
++        };
++        MendOptions options;
++        options.trimRim = false;
++        const auto report = mendSurface(p, {10000, 10000, 10000}, read, options);
++        REQUIRE(report.gaps.size() == 1);
++        CHECK(report.gaps[0].skipped == "needs more than 2 GiB of scan at once");
++        CHECK(reads == 0);
++    }
++}
++
++TEST_CASE("reports name a volume without folders, queries or credentials")
++{
++    using vc::core::util::mendVolumeLabel;
++    CHECK(mendVolumeLabel("/home/someone/scans/ct.zarr") == "ct.zarr");
++    CHECK(mendVolumeLabel("/home/someone/scans/ct.zarr/") == "ct.zarr");
++    CHECK(mendVolumeLabel("ct.zarr") == "ct.zarr");
++    CHECK(mendVolumeLabel("C:\\scans\\ct.zarr") == "ct.zarr");
++    CHECK(mendVolumeLabel("file:///home/someone/ct.zarr") == "ct.zarr");
++    CHECK(mendVolumeLabel("sftp://someone@host/home/someone/ct.zarr") == "ct.zarr");
++    CHECK(mendVolumeLabel("https://host.org/a/ct.zarr/?X-Amz-Signature=abc#vc-base-scale=1") == "https://host.org/a/ct.zarr");
++    CHECK(mendVolumeLabel("https://user:word@host.org/a/ct.zarr") == "https://host.org/a/ct.zarr");
++    CHECK(mendVolumeLabel("https://host.org?token=a/b@c") == "https://host.org");
++    CHECK(mendVolumeLabel("s3://bucket/ct.zarr") == "s3://bucket/ct.zarr");
++    CHECK(mendVolumeLabel("https://user:wo/r?d@host.org:80/a/ct.zarr?key=abc") == "https://host.org:80/a/ct.zarr");
++}
++
++TEST_CASE("messages keep what they say and lose queries and credentials")
++{
++    using vc::core::util::mendPublicText;
++    CHECK(mendPublicText("no group at https://user:word@host.org/ct.zarr?key=abc (.zgroup not found)", "") == "no group at https://host.org/ct.zarr (.zgroup not found)");
++    CHECK(mendPublicText("GET \"http://host.org:80/0/1?a=b#c\" and s3://key:word@bucket/x: failed", "") == "GET \"http://host.org:80/0/1\" and s3://bucket/x: failed");
++    // Parts of the address in use are known, so they go without an address around them as well.
++    CHECK(mendPublicText("cannot read /ct.zarr/0?key=a b 'c'", "https://user:word@host.org/ct.zarr?key=a b 'c'") == "cannot read /ct.zarr/0");
++    CHECK(mendPublicText("user:word@host.org refused", "https://user:word@host.org/ct.zarr") == "host.org refused");
++    CHECK(mendPublicText("cannot open /scans/ct.zarr", "/scans/ct.zarr") == "cannot open /scans/ct.zarr");
++    CHECK(mendPublicText("GET http://host.org/0: HTTP 403: <?xml version=\"1.0\"?><Error><AWSAccessKeyId>KEY</AWSAccessKeyId></Error>", "") == "GET http://host.org/0: HTTP 403");
++    CHECK(mendPublicText("HTTP 403\nKEY", "") == "HTTP 403");
++    CHECK(mendPublicText("", "") == "");
++    // Nothing a server answered, in whatever form.
++    for (const char* body : {R"({"token": "KEY"})", "KEY", "denied for KEY", "<html>KEY</html>", "\nKEY", "HTTP 200: KEY"})
++        CHECK(mendPublicText("GET http://host.org/0?key=KEY: HTTP 403: " + std::string(body), "http://host.org/0?key=KEY") == "GET http://host.org/0: HTTP 403");
++    CHECK(mendPublicText("no answer: HTTP 12345 is no status", "") == "no answer: HTTP 12345 is no status");
++}
++
++TEST_CASE("a failed read says where and the HTTP status, and nothing else")
++{
++    using vc::core::util::mendReadFailure;
++    const std::string location = "https://user:word@host.org/ct.zarr?key=KEY";
++    CHECK(mendReadFailure("GET https://host.org/ct.zarr/0/1?key=KEY: HTTP 403: {\"token\": \"KEY\"}", location) == "https://host.org/ct.zarr: HTTP 403");
++    CHECK(mendReadFailure("GET https://host.org/ct.zarr/0/1 failed after 5 attempts: HTTP 503", location) == "https://host.org/ct.zarr: HTTP 503");
++    CHECK(mendReadFailure("syntax error while parsing value; last read: 'KEY'", location) == "https://host.org/ct.zarr");
++    CHECK(mendReadFailure("", location) == "https://host.org/ct.zarr");
++}
+diff --git a/volume-cartographer/core/test/test_tool_store_modes.cpp b/volume-cartographer/core/test/test_tool_store_modes.cpp
+index e15877c..c8b8b51 100644
+--- a/volume-cartographer/core/test/test_tool_store_modes.cpp
++++ b/volume-cartographer/core/test/test_tool_store_modes.cpp
+@@ -14,12 +14,14 @@
+ #include <fstream>
+ #include "vc/core/util/QuadSurface.hpp"
+ #include <vc_object_store/Uuid.hpp>
++#include "support/LoopbackHttpServer.hpp"
+ 
+ #include <opencv2/core.hpp>
+ #include "vc/core/util/ImageMat.hpp"
+ 
+ #include <cmath>
+ #include <cstdlib>
++#include <map>
+ #include <regex>
+ #include <tuple>
+ #include <algorithm>
+@@ -361,6 +363,397 @@ TEST_CASE("vc_objrefine retains fractional intensities when computing offsets")
+     CHECK(z == doctest::Approx(expected).epsilon(1e-5));
+ }
+ 
++TEST_CASE("vc_mend fills a stored surface into a new object as it fills a tifxyz, and keeps hidden points hidden")
++{
++    Fixture f;
++    // A bright flat sheet at z = 64, a surface on it with two holes, one of them hidden on purpose.
++    const vcr::zarr::CreateOptions levelZero{.shape = {128, 192, 192}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(f.dir / "sheet.zarr" / "0", levelZero);
++    std::vector<uint8_t> voxels(128 * 192 * 192);
++    for (size_t z = 0; z < 128; ++z)
++        for (size_t i = 0; i < 192 * 192; ++i) voxels[z * 192 * 192 + i] = uint8_t(30 + 150 * std::exp(-.5 * std::pow((double(z) - 64) / 2.2, 2)) + (i * 7) % 11);
++    vcr::zarr::Writer::open(f.dir / "sheet.zarr" / "0").writeRegion({0, 0, 0}, {128, 192, 192}, voxels.data());
++    cv::Mat_<cv::Vec3f> points(32, 32);
++    for (int r = 0; r < 32; ++r)
++        for (int c = 0; c < 32; ++c) points(r, c) = {32.f + 4.f * c, 32.f + 4.f * r, 64.f};
++    points(cv::Rect(6, 6, 6, 6)).setTo(cv::Vec3f(-1, -1, -1));
++    points(cv::Rect(20, 20, 4, 4)).setTo(cv::Vec3f(-1, -1, -1));
++    cv::Mat_<uchar> hidden(32, 32, uchar(0));
++    hidden(cv::Rect(20, 20, 4, 4)) = 255;
++    QuadSurface surface(points, {0.25f, 0.25f});
++    surface.setChannel("growth_exclusions", hidden);
++    surface.save(f.dir / "holes.tifxyz", true);
++    const auto uuid = util::newUuid();
++    {
++        OpenOptions options; options.author = "tool-store-test";
++        auto db = ObjectStore::open(f.store, options);
++        auto txn = db.write();
++        ObjectRecord record; record.uuid = uuid; record.kind = "surface"; record.name = "holes";
++        record.meta = R"({"coordinates":{"volume_uuid":"vol","scale_factor":1},"grid_offset":[3,4],"source":{"at":[{"url":"https://user:word@host.org/ct.zarr?audit=CHECK_QUERY"}]}})";
++        db.upsertObject(txn, record);
++        db.putGeometry(txn, uuid, quad_surface_geometry(surface));
++        txn.commit();
++    }
++    const std::string bin = tool("VC_MEND_BIN") + " --volume \"" + (f.dir / "sheet.zarr").string() + "\"";
++    run(bin + " --input \"" + (f.dir / "holes.tifxyz").string() + "\" --output \"" + (f.dir / "filled").string() + "\"", f.dir / "file.log");
++    const auto files = load_quad_from_tifxyz(f.dir / "filled");
++    CHECK(cv::norm((*files->rawPointsPtr())(8, 8) - cv::Vec3f(64, 64, 64)) < 0.5);
++    CHECK((*files->rawPointsPtr())(21, 21)[0] == -1);
++    CHECK((*files->rawPointsPtr())(2, 2) == points(2, 2));
++    const auto created = surfaceUuid(run(bin + " --store \"" + f.store.string() + "\" --surface " + uuid + " --name filled", f.dir / "store.log"));
++    OpenOptions options; options.author = "tool-store-test";
++    auto db = ObjectStore::open(f.store, options);
++    auto txn = db.read();
++    const auto stored = load_quad_from_store(vc::objects::LocalStoreReader(db, txn), created);
++    CHECK(cv::norm((*stored->rawPointsPtr())(cv::Rect(0, 0, 18, 18)), (*files->rawPointsPtr())(cv::Rect(0, 0, 18, 18)), cv::NORM_INF) == 0);
++    CHECK(db.objectByUuid(txn, created)->name == "filled");
++    CHECK(db.objectByUuid(txn, created)->meta.find("sheet.zarr") != std::string::npos);
++    CHECK(db.objectByUuid(txn, created)->meta.find(f.dir.string()) == std::string::npos);
++    CHECK(db.objectByUuid(txn, created)->meta.find("grid_offset") != std::string::npos);
++    for (const char* secret : {"CHECK_QUERY", "user:word"}) CHECK(db.objectByUuid(txn, created)->meta.find(secret) == std::string::npos);
++    CHECK(db.objectByUuid(txn, uuid)->name == "holes");
++}
++
++namespace {
++// Exit status and output of a command that may fail.
++std::pair<int, std::string> attempt(const std::string& command, const fs::path& log)
++{
++    const int status = std::system((command + " > \"" + log.string() + "\" 2>&1").c_str());
++    return {status, readFile(log)};
++}
++
++std::map<std::string, std::string> filesIn(const fs::path& folder)
++{
++    std::map<std::string, std::string> out;
++    for (const auto& entry : fs::recursive_directory_iterator(folder))
++        out[fs::relative(entry.path(), folder).string()] = entry.is_regular_file() ? readFile(entry.path()) : "";
++    return out;
++}
++
++// A 32 x 32 grid on a bright flat sheet with one hole of 36 points, as a tifxyz folder and its scan.
++struct Sheet {
++    fs::path dir = fs::temp_directory_path() / ("vc-mend-" + util::newUuid());
++    fs::path input = dir / "holes.tifxyz", scan = dir / "sheet.zarr", out = dir / "filled";
++    cv::Mat_<cv::Vec3f> points = cv::Mat_<cv::Vec3f>(32, 32);
++    const cv::Rect hole{10, 10, 6, 6};
++    explicit Sheet(double voxelSize = 0)
++    {
++        fs::create_directories(dir);
++        const vcr::zarr::CreateOptions level{.shape = {128, 192, 192}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++        vcr::zarr::Writer::create(scan / "0", level);
++        std::vector<uint8_t> voxels(128 * 192 * 192);
++        for (size_t z = 0; z < 128; ++z)
++            for (size_t i = 0; i < 192 * 192; ++i) voxels[z * 192 * 192 + i] = uint8_t(30 + 150 * std::exp(-.5 * std::pow((double(z) - 64) / 2.2, 2)) + (i * 7) % 11);
++        vcr::zarr::Writer::open(scan / "0").writeRegion({0, 0, 0}, {128, 192, 192}, voxels.data());
++        if (voxelSize > 0)
++            std::ofstream(scan / "meta.json") << nlohmann::json{{"type", "vol"}, {"format", "zarr"}, {"uuid", "sheet"}, {"name", "sheet"}, {"width", 192},
++                                                                {"height", 192}, {"slices", 128}, {"voxelsize", voxelSize}, {"min", 0}, {"max", 255}};
++        for (int r = 0; r < 32; ++r)
++            for (int c = 0; c < 32; ++c) points(r, c) = {32.f + 4.f * c, 32.f + 4.f * r, 64.f};
++        points(hole).setTo(cv::Vec3f(-1, -1, -1));
++        save(false, false);
++    }
++    ~Sheet() { std::error_code ignored; fs::remove_all(dir, ignored); }
++    void save(bool black, bool marked)
++    {
++        fs::remove_all(input);
++        QuadSurface surface(points.clone(), {0.25f, 0.25f});
++        cv::Mat_<uchar> mask(32, 32, uchar(255)), marks(32, 32, uchar(0));
++        if (black) mask(hole) = 0;
++        if (marked) marks(hole) = 255;
++        surface.setChannel("mask", mask);
++        surface.setChannel("growth_exclusions", marks);
++        surface.save(input, true);
++    }
++    // `extra` comes last. The output is removed first, so that runs can follow each other.
++    std::pair<int, std::string> mend(const std::string& extra = "", const std::string& output = "")
++    {
++        if (output.empty()) fs::remove_all(out);
++        return attempt(tool("VC_MEND_BIN") + " --volume \"" + scan.string() + "\" --input \"" + input.string() + "\" --output \"" +
++                           (output.empty() ? out.string() : output) + "\" " + extra, dir / "run.log");
++    }
++};
++}
++
++TEST_CASE("vc_mend refuses an input with an unfinished save and leaves it as it is")
++{
++    Sheet f;
++    const auto journal = f.input / ".vc-save-rollback";
++    for (const bool ready : {true, false}) {
++        fs::create_directories(journal);
++        if (ready) std::ofstream(journal / ".ready") << "ready\n";
++        const auto before = filesIn(f.input);
++        const auto [status, text] = f.mend();
++        CHECK(status != 0);
++        CHECK(text.find("unfinished save") != std::string::npos);
++        CHECK(filesIn(f.input) == before);
++        CHECK(!fs::exists(f.out));
++        fs::remove_all(journal);
++    }
++    // A damaged input is refused as well, and also left alone.
++    for (const char* name : {"meta.json", "y.tif", "mask.tif", "growth_exclusions.tif"}) {
++        f.save(false, true);
++        std::ofstream(f.input / name, std::ios::binary) << "II";
++        const auto before = filesIn(f.input);
++        CHECK(f.mend().first != 0);
++        CHECK(filesIn(f.input) == before);
++        CHECK(!fs::exists(f.out));
++    }
++    // So is a link to nowhere: what it switched off is unknown.
++    for (const char* name : {"mask.tif", "growth_exclusions.tif", ".vc-save-rollback"}) {
++        INFO(name);
++        f.save(false, false);
++        fs::remove(f.input / name);
++        fs::create_symlink("nowhere", f.input / name);
++        const auto [status, text] = f.mend();
++        CHECK(status != 0);
++        CHECK(text.find(name) != std::string::npos);
++        CHECK(std::count(text.begin(), text.end(), '\n') == 1);
++        CHECK(!fs::exists(f.out));
++    }
++}
++
++TEST_CASE("vc_mend takes over no addresses, credentials or folders from the metadata of its input")
++{
++    Sheet f;
++    auto meta = nlohmann::json::parse(readFile(f.input / "meta.json"));
++    const std::string address = "https://user:word@host.org/ct.zarr?audit=CHECK_QUERY";
++    meta["volume"] = address;
++    meta["source"] = {{"runs", {{{"argv", {"--volume", address}}, {"folder", "/home/someone"}}}}};
++    meta[address] = 1;
++    meta["mend"] = {{"volume", address}};
++    meta["tags"] = {{address, {{"user", "someone"}}}};
++    meta["area_vx2"] = 5;
++    meta["components"] = {{0, 32}};
++    meta["grid_offset"] = {address, 4};
++    std::ofstream(f.input / "meta.json") << meta;
++    const auto [status, text] = f.mend();
++    INFO(text);
++    REQUIRE(status == 0);
++    for (const auto& [name, data] : filesIn(f.out)) {
++        INFO(name);
++        for (const char* secret : {"CHECK_QUERY", "user:word", "someone"}) CHECK(data.find(secret) == std::string::npos);
++    }
++    const auto written = nlohmann::json::parse(readFile(f.out / "meta.json"));
++    std::vector<std::string> names;
++    for (const auto& [name, ignored] : written.items()) names.push_back(name);
++    CHECK(names == std::vector<std::string>{"bbox", "components", "format", "mend", "scale", "type", "uuid"});
++    CHECK(written["components"] == meta["components"]);
++    CHECK(written["scale"] == meta["scale"]);
++    CHECK(written["uuid"] != meta["uuid"]);
++}
++
++TEST_CASE("vc_mend shows no query or credentials when a volume cannot be read")
++{
++    Sheet f;
++    const auto [status, text] = attempt(tool("VC_MEND_BIN") + " --volume \"http://user:word@127.0.0.1:9/ct.zarr?audit=CHECK_QUERY\" --input \"" + f.input.string() +
++                                            "\" --output \"" + f.out.string() + "\"", f.dir / "run.log");
++    INFO(text);
++    CHECK(status != 0);
++    CHECK(text.find("127.0.0.1") != std::string::npos);
++    for (const char* secret : {"CHECK_QUERY", "word"}) CHECK(text.find(secret) == std::string::npos);
++}
++
++TEST_CASE("vc_mend shows and stores nothing of what a server answers")
++{
++    using Server = vc::test::LoopbackHttpServer;
++    Sheet f(8);
++    const std::string secret = "CHECK_REPLY";
++    // `refused` is answered with `status` and a body that repeats the token of the request.
++    const auto mend = [&](const std::string& refused, int status, const std::string& type, const std::string& body, const std::string& extra = "") {
++        Server server;
++        server.serveDirectory(f.scan, "/sheet.zarr");
++        server.setHandler([&](const Server::Request& r) -> std::optional<Server::Response> {
++            if (r.path.find(refused) == std::string::npos) return std::nullopt;
++            const auto token = r.query.find("token");
++            std::string text = body;
++            text.replace(text.find('@'), 1, token == r.query.end() ? secret : token->second);
++            return Server::Response{status, text, {{"Content-Type", type}}};
++        });
++        fs::remove_all(f.out);
++        fs::remove_all(f.dir / "home");
++        fs::create_directories(f.dir / "home");
++        const auto home = "\"" + (f.dir / "home").string() + "\"";
++        auto result = attempt("HOME=" + home + " XDG_CACHE_HOME=" + home + " NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 " + tool("VC_MEND_BIN") + " --volume \"" + server.url() +
++                                  "/sheet.zarr?token=" + secret + "&mode=read\" --input \"" + f.input.string() + "\" --output \"" + f.out.string() + "\" " + extra,
++                              f.dir / "run.log");
++        const auto asked = server.requests();
++        CHECK(std::any_of(asked.begin(), asked.end(), [&](const auto& r) { return r.path.find(refused) != std::string::npos; }));
++        INFO(refused << " " << type << "\n" << result.second);
++        CHECK(result.second.find(secret) == std::string::npos);
++        CHECK(result.second.find("mode=read") == std::string::npos);
++        if (fs::exists(f.out))
++            for (const auto& [name, data] : filesIn(f.out)) {
++                INFO(name);
++                CHECK(data.find(secret) == std::string::npos);
++            }
++        return std::pair{WEXITSTATUS(result.first), result.second};
++    };
++    const std::pair<const char*, const char*> replies[]{{"application/json", R"({"error": "Invalid token", "token": "@"})"},
++                                                        {"text/plain", "token @ is not valid"},
++                                                        {"text/html", "Token @ is not valid<br><a href=\"/\">Back</a>"}};
++    // One hole, and none of its scan can be read.
++    for (const auto& [type, body] : replies) {
++        const auto [status, text] = mend("/0/0.", 403, type, body);
++        INFO(type << "\n" << text);
++        CHECK(status == 2);
++        CHECK(text.find("/sheet.zarr: HTTP 403\n") != std::string::npos);
++        CHECK(!fs::exists(f.out));
++    }
++    // Two holes. Only the first one needs the blocks that are refused.
++    f.points(cv::Rect(22, 22, 4, 4)).setTo(cv::Vec3f(-1, -1, -1));
++    f.save(false, false);
++    for (const auto& [type, body] : replies) {
++        const auto [status, text] = mend("/0/0.0.", 403, type, body);
++        INFO(type << "\n" << text);
++        CHECK(status == 0);
++        CHECK(text.find("/sheet.zarr: HTTP 403\n") != std::string::npos);
++        REQUIRE(fs::exists(f.out / "mend.json"));
++        const auto report = nlohmann::json::parse(readFile(f.out / "mend.json"));
++        REQUIRE(report["gaps"].size() == 2);
++        CHECK(report["gaps"][0]["skipped"].get<std::string>().ends_with("/sheet.zarr: HTTP 403"));
++        CHECK(report["gaps"][1]["filled"] == 16);
++    }
++    // Before any hole: the header is refused or is no header, and the metadata is refused.
++    for (const auto& [type, body] : replies) {
++        CHECK(mend("/.zarray", 403, type, body).first == 1);
++        CHECK(mend("/.zarray", 200, type, body).first == 1);
++        const auto [status, text] = mend("/meta.json", 403, type, body);
++        INFO(text);
++        CHECK(status == 0);
++        CHECK(text.find("no voxel size") != std::string::npos);
++    }
++}
++
++TEST_CASE("vc_mend leaves no new folder behind when it writes no surface")
++{
++    Sheet f;
++    const auto output = f.dir / "new" / "deeper" / "filled";
++    const auto good = f.scan;
++    f.save(true, false);
++    CHECK(WEXITSTATUS(f.mend("", output.string()).first) == 2);  // nothing to fill
++    CHECK(!fs::exists(f.dir / "new"));
++    f.scan = f.dir / "absent.zarr";
++    CHECK(WEXITSTATUS(f.mend("--fill-masked", output.string()).first) == 1);
++    CHECK(!fs::exists(f.dir / "new"));
++    f.scan = good;
++    // A folder that was there before stays, and so do those around a result.
++    fs::create_directories(f.dir / "new");
++    CHECK(f.mend("", output.string()).first != 0);
++    CHECK(fs::is_empty(f.dir / "new"));
++    CHECK(f.mend("--fill-masked", output.string()).first == 0);
++    CHECK(fs::exists(output / "meta.json"));
++}
++
++TEST_CASE("vc_mend writes only into a new output folder outside the input")
++{
++    Sheet f;
++    const auto before = filesIn(f.input), scanBefore = filesIn(f.scan);
++    const auto same = [&] { return filesIn(f.input) == before && filesIn(f.scan) == scanBefore; };
++    // The report cannot be anything but a new .json file in the output folder.
++    for (const std::string& name : {(f.input / "x.tif").string(), (f.input / "new.json").string(), std::string("../holes.tifxyz/x.tif"),
++                                    std::string("../report.json"), std::string("x.tif"), std::string("meta.json"), std::string("META.json"),
++                                    std::string("mend_filled.tif"), std::string("."), std::string("..")}) {
++        INFO(name);
++        CHECK(f.mend("--report \"" + name + "\"").first != 0);
++        CHECK(same());
++        CHECK(!fs::exists(f.out));
++    }
++    CHECK(!fs::exists(f.dir / "report.json"));
++    // Neither can the output be, or lie in, a folder that is already there under another name.
++    fs::create_directory_symlink(f.input, f.dir / "alias");
++    fs::create_directory_symlink(f.dir / "nowhere", f.dir / "dangling");
++    for (const auto& output : {f.input, f.input / "new", f.dir / "alias", f.dir / "alias" / "new", f.dir / "alias" / "a" / "b", f.dir / "dangling",
++                               f.scan / "new", f.dir / "nowhere" / ".." / "holes.tifxyz" / "new"}) {
++        INFO(output.string());
++        CHECK(f.mend("", output.string()).first != 0);
++        CHECK(same());
++    }
++    CHECK(!fs::exists(f.dir / "nowhere"));
++    // A trailing slash is fine, and nothing but the output appears next to it.
++    const auto count = [&] { return std::distance(fs::directory_iterator(f.dir), fs::directory_iterator{}); };
++    const auto entries = count();
++    CHECK(f.mend("--report holes.json", f.out.string() + "/").first == 0);
++    CHECK(count() == entries + 1);
++    CHECK(fs::exists(f.out / "holes.json"));
++    CHECK(same());
++}
++
++TEST_CASE("vc_mend keeps holes open that the mask or growth_exclusions switch off")
++{
++    Sheet f;
++    const auto filled = [&](const std::string& extra) {
++        const auto [status, text] = f.mend(extra);
++        INFO(text);
++        CHECK((status == 0) == fs::exists(f.out));
++        return fs::exists(f.out) ? cv::countNonZero(load_quad_from_tifxyz(f.out)->channel("mend_filled", SURF_CHANNEL_NORESIZE)) : 0;
++    };
++    for (const bool black : {false, true})
++        for (const bool marked : {false, true}) {
++            f.save(black, marked);
++            INFO("black " << black << " marked " << marked);
++            CHECK(filled("") == (black || marked ? 0 : 36));
++            CHECK(filled("--fill-masked") == (marked ? 0 : 36));
++        }
++    f.save(true, false);
++    CHECK(f.mend().second.find("--fill-masked") != std::string::npos);
++}
++
++TEST_CASE("vc_mend reports counts that add up and no private locations")
++{
++    Sheet f;
++    f.points(cv::Rect(0, 20, 3, 3)).setTo(cv::Vec3f(-1, -1, -1));
++    f.save(false, false);
++    REQUIRE(f.mend().first == 0);
++    const auto text = readFile(f.out / "mend.json");
++    const auto report = nlohmann::json::parse(text);
++    REQUIRE(report["gaps"].size() == 2);
++    int missing = 0;
++    for (const auto& g : report["gaps"]) {
++        CHECK(g["missing"].get<int>() == g["filled"].get<int>() + g["left_open"].get<int>());
++        missing += g["missing"].get<int>();
++    }
++    CHECK(missing == 45);
++    CHECK(report["missing_points"] == 45);
++    CHECK(report["filled_points"] == 36);
++    CHECK(report["left_open_points"] == 9);
++    CHECK(report["volume"] == "sheet.zarr");
++    CHECK(nlohmann::json::parse(readFile(f.out / "meta.json"))["mend"]["volume"] == "sheet.zarr");
++    for (const auto& [name, data] : filesIn(f.out)) {
++        INFO(name);
++        CHECK(data.find(f.dir.string()) == std::string::npos);
++    }
++}
++
++TEST_CASE("vc_mend picks a level the volume has")
++{
++    Sheet f(2.4);  // a fine scan of which only level 0 is stored; 8 um would be level 2
++    const auto [status, text] = f.mend();
++    INFO(text);
++    CHECK(status == 0);
++    CHECK(text.find("level 0") != std::string::npos);
++    CHECK(f.mend("--level 2").first != 0);
++}
++
++#ifdef __linux__
++TEST_CASE("vc_mend holds only the scan near the surface in memory")
++{
++    Sheet f;
++    const vcr::zarr::CreateOptions huge{.shape = {3300, 3300, 3300}, .chunks = {128, 128, 128}, .compressor = "", .overwrite = true};
++    fs::remove_all(f.scan);
++    vcr::zarr::Writer::create(f.scan / "0", huge);
++    f.points(9, 9) = {3200, 3200, 3200};  // one stray point at the rim makes the box 3200 voxels wide
++    f.save(false, false);
++    std::ofstream(f.dir / "limit.sh") << "ulimit -v 2000000\nexec \"$@\"\n";
++    const auto [status, text] = attempt("sh \"" + (f.dir / "limit.sh").string() + "\" " + tool("VC_MEND_BIN") + " --keep-rim --volume \"" + f.scan.string() +
++                                            "\" --input \"" + f.input.string() + "\" --output \"" + f.out.string() + "\"", f.dir / "run.log");
++    INFO(text);
++    CHECK(WEXITSTATUS(status) != 1);  // 0: filled, 2: nothing to fill; 1 would be a failure
++    CHECK(text.find("bad_alloc") == std::string::npos);
++    CHECK(text.find("36 missing") != std::string::npos);
++}
++#endif
++
+ TEST_CASE("vc_grow_seg_from_segments grows a stored surface from stored sources")
+ {
+     // The growth itself is not repeatable (unseeded rand() and OpenMP), so this
+-- 
+2.43.0
+

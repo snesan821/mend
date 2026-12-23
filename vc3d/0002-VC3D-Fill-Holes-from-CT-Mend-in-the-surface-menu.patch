@@ -1,0 +1,176 @@
+From 5f7e2d1904eace9bcc25a11fe7c24ef4221de301 Mon Sep 17 00:00:00 2001
+From: Sri Nesan <119277795+snesan821@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:20:31 -0700
+Subject: [PATCH 2/2] VC3D: Fill Holes from CT (Mend) in the surface menu
+
+Runs vc_mend on the surface and the current volume, into a new surface, and
+asks whether to include holes that are black in the mask. Documents the
+command in the README.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ volume-cartographer/README.md                 | 38 +++++++++++++++++
+ volume-cartographer/apps/VC3D/CWindow.cpp     |  4 ++
+ .../apps/VC3D/SegmentationCommandHandler.cpp  | 41 +++++++++++++++++++
+ .../apps/VC3D/SegmentationCommandHandler.hpp  |  2 +
+ .../apps/VC3D/SurfacePanelController.cpp      |  2 +
+ .../apps/VC3D/SurfacePanelController.hpp      |  1 +
+ 6 files changed, 88 insertions(+)
+
+diff --git a/volume-cartographer/README.md b/volume-cartographer/README.md
+index c005ba1..4ec5890 100644
+--- a/volume-cartographer/README.md
++++ b/volume-cartographer/README.md
+@@ -372,6 +372,44 @@ continues from generation 8 to 15 (1.41 cm² to 7.02 cm² here) and writes the
+ result to a new `auto_grown_<timestamp>/` under the target directory, reading
+ the remote volume as before.
+ 
++#### Filling holes
++
++```bash
++vc_mend -v "$URL" -i out/auto_grown_<timestamp> -o out/filled
++```
++
++`vc_mend` fills enclosed holes by following the CT. A hole starts as the smooth
++fill of its rim and is moved along its normals toward positions where
++neighboring points agree with each other and with the rim in the scan. It prints
++one line per selected hole; enclosed holes fewer than four points apart count as
++one. Points stay open, with the reason, where cells fold, where the scan shows
++no sheet like the one at the rim, and where the sheet turns back at the rim. If
++at least 90% of the nearby windings are in the same order, points that land
++behind the next winding stay open too, once a hole has enough of them to count.
++If less than half of a hole is sound, all of it stays open. A fill that passes
++these checks can still follow the wrong layer, so compare it with the scan.
++
++Traced points do not move, except near a hole, where folded or stretched ones
++are replaced together with their neighbors, thin spurs and loose pieces under 64
++points (`--keep-rim` keeps them all). The channels `mend_filled` and
++`mend_review` mark the written points and the weak ones, and `mend.json` in the
++output lists the selected holes. If nothing can be filled, the exit code is 2 and
++neither surface nor report is written. The input is only read; an input with an
++unfinished save is refused.
++
++A hole with a cell that is black in the mask or marked in `growth_exclusions`
++stays open as a whole. Resuming growth leaves the mask black at every hole, so
++by default nothing is filled there; `--fill-masked` lifts the black mask, and
++never a mark in `growth_exclusions`. For one hole, at most 2 GiB of CT is held at
++a time; one that needs more stays open. Solving and the reader's cache need
++memory on top.
++
++It reads the stored pyramid level nearest 8 µm per voxel unless `--level` says
++otherwise. In VC3D, right-click a surface of the object store and choose **Fill
++Holes from CT (Mend)**. It asks whether to include holes that are black in the
++mask. The result is a new surface named `<name>_mended`, and the command output
++says what happened to each hole.
++
+ #### Rendering it
+ 
+ ```bash
+diff --git a/volume-cartographer/apps/VC3D/CWindow.cpp b/volume-cartographer/apps/VC3D/CWindow.cpp
+index de4c1ea..5935688 100644
+--- a/volume-cartographer/apps/VC3D/CWindow.cpp
++++ b/volume-cartographer/apps/VC3D/CWindow.cpp
+@@ -2917,6 +2917,10 @@ void CWindow::CreateWidgets(void)
+             this, [this](const QString& segmentId) {
+                 _segmentationCommandHandler->onAlphaCompRefine(segmentId.toStdString());
+             });
++    connect(_surfacePanel.get(), &SurfacePanelController::fillHolesRequested,
++            this, [this](const QString& segmentId) {
++                _segmentationCommandHandler->onFillHoles(segmentId.toStdString());
++            });
+     connect(_surfacePanel.get(), &SurfacePanelController::slimFlattenRequested,
+             this, [this](const QString& segmentId) {
+                 _segmentationCommandHandler->onSlimFlatten(segmentId.toStdString());
+diff --git a/volume-cartographer/apps/VC3D/SegmentationCommandHandler.cpp b/volume-cartographer/apps/VC3D/SegmentationCommandHandler.cpp
+index 6edfe6a..6cf014c 100644
+--- a/volume-cartographer/apps/VC3D/SegmentationCommandHandler.cpp
++++ b/volume-cartographer/apps/VC3D/SegmentationCommandHandler.cpp
+@@ -1905,6 +1905,47 @@ bool SegmentationCommandHandler::startAlphaCompRefineImpl(
+     return true;
+ }
+ 
++void SegmentationCommandHandler::onFillHoles(const std::string& segmentId)
++{
++    const auto stored = requireStoredSurface(segmentId, true, true);
++    if (!stored) return;
++    const QString title = tr("Fill Holes from CT");
++    const QString volume = _state ? vc3d::commandPathForVolume(_state->currentVolume()) : QString();
++    if (volume.isEmpty()) {
++        QMessageBox::warning(_parentWidget, title, tr("No volume loaded."));
++        return;
++    }
++    const QString executable = vc3d::findToolExecutable(QStringLiteral("vc_mend"));
++    if (executable.isEmpty()) {
++        QMessageBox::warning(_parentWidget, title, tr("vc_mend not found or not executable"));
++        return;
++    }
++    QStringList args{QStringLiteral("--volume"), volume, QStringLiteral("--surface"), QString::fromStdString(stored->uuid),
++                     QStringLiteral("--name"), stored->name + QStringLiteral("_mended")};
++    // A black mask can mean "keep out" or, on a surface that was grown further, just a hole: only the user knows.
++    const auto masked = QMessageBox::question(_parentWidget, title,
++        tr("Also fill holes that are black in the surface's mask?\n\n"
++           "Growing a surface further leaves its mask black at every hole. Points you excluded stay open either way."),
++        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::No);
++    if (masked == QMessageBox::Cancel) return;
++    if (masked == QMessageBox::Yes) args << QStringLiteral("--fill-masked");
++
++    auto connection = std::make_shared<QMetaObject::Connection>();
++    *connection = connect(_cmdRunner, &CommandLineToolRunner::toolFinished, this,
++        [this, connection](CommandLineToolRunner::Tool tool, bool success, const QString&, const QString&, bool) {
++            if (tool != CommandLineToolRunner::Tool::CustomCommand) return;
++            disconnect(*connection);
++            // The console lists what was done to every hole, also when nothing could be filled.
++            emit statusMessage(success ? tr("Filled surface created: %1").arg(_cmdRunner->createdSurfaces().join(QStringLiteral(", ")))
++                                       : tr("No filled surface was created; the command output says why"), 5000);
++        });
++    if (!_cmdRunner->executeCustomCommand(executable, args, QStringLiteral("vc_mend"), {}, stored->store, stored->volumeUuid, stored->voxelScale)) {
++        disconnect(*connection);
++        return;
++    }
++    emit statusMessage(tr("Filling holes in %1").arg(stored->name), 5000);
++}
++
+ void SegmentationCommandHandler::handleNeighborCopyToolFinished(bool success)
+ {
+     if (!_neighborCopyJob) {
+diff --git a/volume-cartographer/apps/VC3D/SegmentationCommandHandler.hpp b/volume-cartographer/apps/VC3D/SegmentationCommandHandler.hpp
+index 06de5e3..0709ac6 100644
+--- a/volume-cartographer/apps/VC3D/SegmentationCommandHandler.hpp
++++ b/volume-cartographer/apps/VC3D/SegmentationCommandHandler.hpp
+@@ -182,6 +182,8 @@ public slots:
+     void onFlipSurface(const std::string& segmentId, bool flipU);
+     void onRotateSurface(const std::string& segmentId);
+     void onAlphaCompRefine(const std::string& segmentId);
++    // Fill the surface's enclosed holes from the current volume with vc_mend, into a new surface.
++    void onFillHoles(const std::string& segmentId);
+     void onSlimFlatten(const std::string& segmentId);
+     void onGrowTrackPatches();
+     void onNeighborCopyRequested(const QString& segmentId, bool copyOut);
+diff --git a/volume-cartographer/apps/VC3D/SurfacePanelController.cpp b/volume-cartographer/apps/VC3D/SurfacePanelController.cpp
+index 83b96ec..2e53231 100644
+--- a/volume-cartographer/apps/VC3D/SurfacePanelController.cpp
++++ b/volume-cartographer/apps/VC3D/SurfacePanelController.cpp
+@@ -550,6 +550,8 @@ void SurfacePanelController::showContextMenu(const QPoint& pos)
+ 
+     addToolAction(tr("Rotate Surface 90° CW"), usable, &SurfacePanelController::rotateSurfaceRequested);
+     addToolAction(tr("Refine (Alpha-comp)"), usable, &SurfacePanelController::alphaCompRefineRequested);
++    addToolAction(tr("Fill Holes from CT (Mend)"), usable, &SurfacePanelController::fillHolesRequested)
++        ->setToolTip(tr("Fill enclosed holes by following the scan, into a new surface"));
+     addToolAction(tr("SLIM-flatten"), usable, &SurfacePanelController::slimFlattenRequested);
+ 
+     contextMenu.addSeparator();
+diff --git a/volume-cartographer/apps/VC3D/SurfacePanelController.hpp b/volume-cartographer/apps/VC3D/SurfacePanelController.hpp
+index fa7d44e..5d433df 100644
+--- a/volume-cartographer/apps/VC3D/SurfacePanelController.hpp
++++ b/volume-cartographer/apps/VC3D/SurfacePanelController.hpp
+@@ -154,6 +154,7 @@ signals:
+     void cropBoundsRequested(const QString& segmentId);
+     void slimFlattenRequested(const QString& segmentId);
+     void alphaCompRefineRequested(const QString& segmentId);
++    void fillHolesRequested(const QString& segmentId);
+     void statusMessageRequested(const QString& message, int timeoutMs);
+     void resumeLocalGrowPatchRequested(const QString& segmentId);
+     void neighborCopyRequested(const QString& segmentId, bool copyOut);
+-- 
+2.43.0
+
