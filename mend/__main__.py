@@ -12,7 +12,7 @@ import numpy as np
 from recto import surface
 from recto.repair import plan, repair
 from recto.volume import Volume
-from .fill import fill, fill_slits
+from .fill import count_missing, fill, fill_slits
 from .rims import trim
 from . import DISPLAY_NAME
 from .access import Scan
@@ -35,7 +35,7 @@ REASONS = {
     "Band exceeds memory budget": "too large for one solve",
     "CT read budget exceeded": "over the limit of --max-read-mib",
     "CT box outside array": "too close to the edge of the scan",
-    "Storage chunk intersects reserved z": "in a reserved part of the scan",
+    "Storage chunk intersects reserved z": "in the top third of a prize scroll (left out by --skip-top-third)",
 }
 
 
@@ -63,6 +63,10 @@ def main(argv=None):
                    help="Raw read budget, per run. Default 256 with --scan, no limit for a local volume")
     p.add_argument("--strict",action="store_true",
                    help="Never replace a damaged rim point, and fill only whole gaps without any warning")
+    p.add_argument("--replace-rim",action="store_true",
+                   help="Also replace folded or stretched traced points at the rim of a hole. Without it no traced point ever changes")
+    p.add_argument("--skip-top-third",action="store_true",
+                   help="With --scan, do not read the top third of the prize scrolls, which training sets of ink models leave out")
     p.add_argument("--no-windings",action="store_true",help="Do not use the other windings of the segment as walls")
     p.add_argument("--slits",action="store_true",
                    help="Fill only long narrow slits, smoothly, including those that run off the edge. Needs no CT")
@@ -90,6 +94,8 @@ def main(argv=None):
         p.error("--slits works from the grid alone. Run it before the other repairs")
     if args.sections and not args.strict:
         p.error("--sections needs --strict, which fills a gap completely or not at all")
+    if args.replace_rim and (args.strict or args.slits):
+        p.error("--replace-rim belongs to the standard mode")
     if args.include_flagged and not args.strict:
         p.error("--include-flagged belongs to --strict. The standard mode already fills and marks uncertain points")
     if args.level and (args.sections or args.plan):
@@ -115,9 +121,13 @@ def main(argv=None):
     try:
         src = surface.read(args.input)
         if args.plan:
+            opened = None
             if not args.strict:
-                src, _ = trim(src)      # the holes as the fill will see them
-            for _, entry in plan(src,args.at,args.allow_masked_gaps):
+                src, opened = trim(src)      # the holes as the fill will see them
+            entries = [entry for _, entry in plan(src,args.at,args.allow_masked_gaps,near_edge=not args.strict)]
+            if opened is not None and not args.replace_rim:
+                count_missing(src, opened, entries)
+            for entry in entries:
                 print(json.dumps(entry,sort_keys=True))
             return 0
         if args.sections:
@@ -138,7 +148,7 @@ def main(argv=None):
         if args.level:
             from . import level
             work = level.down(src, args.level)
-        reader = (Scan(args.scan, args.max_read_mib, args.level) if args.scan else
+        reader = (Scan(args.scan, args.max_read_mib, args.level, whole=not args.skip_top_third) if args.scan else
                   Volume(args.volume, origin=args.origin_xyz, limit_mib=args.max_read_mib))
         with reader as ct:
             data = sections.Capture(ct) if args.sections else ct
@@ -152,7 +162,8 @@ def main(argv=None):
                                               allow_masked=args.allow_masked_gaps, suspect=suspect)
             else:
                 out, changed, suspect, report = fill(work, data, locations=args.at, strict=args.strict, method=method,
-                                                     allow_masked=args.allow_masked_gaps, windings=not args.no_windings)
+                                                     allow_masked=args.allow_masked_gaps, windings=not args.no_windings,
+                                                     keep_rim=not args.replace_rim)
         if args.level:
             out = level.up(src, out, changed, args.level)
             report.update(level=args.level, xyz_sha256=surface.digest(out.xyz))
@@ -195,6 +206,7 @@ def main(argv=None):
         part = sum(1 for r in rows if 0 < r["written"] < r["missing"])
         print(f'{DISPLAY_NAME} filled {report["written"]} points: {whole} holes completely, {part} in part, '
               f'{len(rows)-whole-part} left open. {report["replaced_rim_points"]} damaged rim points replaced.')
+        print(f'Of {len(report["holes"])} enclosed holes in the input, {report["completed"]} are complete now.')
         why = {}
         for r in rows:
             if r["written"] == 0:

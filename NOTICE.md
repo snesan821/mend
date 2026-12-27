@@ -1,6 +1,6 @@
 # Data and software credits
 
-The Python code and its instructions are available under [MIT](LICENSE). The villa patches in `vc3d/` are GPL-3.0 or later, and the [pictures](#pictures) are CC BY-NC 4.0. This package contains no scan volumes and no weights. It contains 40 [small windows of public traces](#traces). A source address, header check or example command grants no data rights. Review each scan's terms before retrieving or sharing anything. Observe restrictions on commercial use, reserved regions, scholarly publication and derived material.
+The Python code and its instructions are available under [MIT](LICENSE). The villa patches in `vc3d/` are GPL-3.0 or later, and the [pictures](#pictures) are CC BY-NC 4.0. This package contains no scan volumes. Coefficients for the fitted risk model are in `recto/evidence.py`. It contains 40 [small windows of public traces](#traces). A source address, header check or example command grants no data rights. Review each scan's terms before retrieving or sharing anything. Observe restrictions on commercial use, reserved regions, scholarly publication and derived material.
 
 **Vesuvius Challenge – CT Scans of Herculaneum Papyri**. Credit Giorgio Angelotti, Stephen Parsons, Sean Johnson, Elian Rafael Dal Prà, Johannes Rudolph, Paul Tafforeau, Alessandro Mirone, Paul Henderson, Hendrik Schilling, Forrest McDonald, David Josey, Youssef Nader, C. Seth Parker and W. Brent Seales. Vesuvius Challenge. [Dataset and requested citation](https://scrollprize.org/data), HTTP last modified December 17, checked December 20, 2026. [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) on the scans used here.
 
@@ -20,8 +20,11 @@ The broader evaluation also used Villa by Vesuvius Challenge contributors, and c
 
 The files in `images/` show slices of public CT scans and views sampled from them. They are **not** under the MIT license. They are adapted from **Vesuvius Challenge – CT Scans of Herculaneum Papyri** (authors listed above), licensed [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/), and are shared under the same license. Changes made: cropped, contrast adjusted, sampled along a surface, surface contours and labels drawn in. The traced surfaces are from ATLAS-15k by Samir Lerognon (MIT).
 
+One picture differs: the trace in `real.jpg` is the Vesuvius Challenge contributors’ [PHerc. 814 segment](https://scrollprize.org/data_browser/PHerc0814) with proposed additions.
+
 | Picture | Scan |
 |---|---|
+| `real.jpg` | PHerc. 814, 20250804134230, 9.362 µm, on the published segment 20250925161630 |
 | `top.png`, `PHerc0800.jpg` | PHerc. 800, 20250521135224, 8.64 µm |
 | `PHerc0125.jpg` | PHerc. 125, 20250821151825, 9.362 µm |
 | `PHerc0175A.jpg` | PHerc. 175A, 20250521115057, 8.64 µm |

@@ -102,16 +102,39 @@ class Blocks:
         home = self._slot(i//128)
         crossing = j//128 != i//128
         out = np.zeros(len(p))
+        weights = [(1-f[:, k], f[:, k]) for k in range(3)]
+        # Nearly every point has all eight corners in one block, where they are a fixed step apart.
+        whole = ~crossing.any(1) & (home >= 0)
+        first = np.flatnonzero(whole)
+        q = i[first] % 128
+        flat = ((home[first]*128+q[:, 2])*128+q[:, 1])*128+q[:, 0]
+        clamped = (j[first]-i[first]).T      # 0 instead of 1 at the far face of the box
+        steps = (clamped[0], clamped[1]*128, clamped[2]*128*128)
+        rest = np.flatnonzero(~whole)
+        store = self.data.reshape(-1)
         for corner in np.ndindex(2, 2, 2):
             c = np.array(corner, bool)
-            at = np.where(c, j, i)
-            slot = home
-            moved = crossing[:, c].any(1)
-            if moved.any():
-                slot = home.copy()
-                slot[moved] = self._slot(at[moved]//128)
-            out += np.prod(np.where(c, f, 1-f), axis=1)*self._values(slot, at)
+            w = weights[0][corner[0]]*weights[1][corner[1]]*weights[2][corner[2]]
+            value = np.zeros(len(p), np.uint8)
+            if len(first):
+                value[first] = store[flat+sum(s for s, k in zip(steps, corner) if k)]
+            if len(rest):
+                at = np.where(c, j[rest], i[rest])
+                value[rest] = self._values(self._slot(at//128), at)
+            out += w*value
         return out.astype(np.float32).reshape(np.shape(xyz)[:-1])
+
+    def dense(self):
+        """The whole box as one array where memory allows it, else this object. Sampling an array is much faster."""
+        if int(np.prod(self.shape))+self.data.nbytes+READING > MAX_SCAN:
+            return self
+        out = np.zeros(self.shape, np.uint8)
+        for key, block in zip(self.keys, self.data):
+            a, b = np.maximum(self.lo, key*128), np.minimum(self.hi, key*128+128)
+            if (b > a).all():
+                into, out_of = (tuple(slice(i, j) for i, j in zip(a-o, b-o))[::-1] for o in (self.lo, key*128))
+                out[into] = block[out_of]
+        return out
 
     def __getitem__(self, index):
         """A dense copy of a small part, by ZYX slices."""

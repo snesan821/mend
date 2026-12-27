@@ -25,29 +25,40 @@ python -m mend segment.tifxyz filled.tifxyz --volume volume.zarr/0
 * `--scan NAME` reads the needed blocks of a public scan over HTTPS. `python -m mend --catalog` lists the names. Make sure it is the scan the segment was traced on. Reading stops at 256 MiB unless you raise `--max-read-mib`.
 * `--at ROW COLUMN` fills only the hole that contains this grid point, together with the holes joined to it. Repeat it for more holes. The report then lists only these.
 * `--level N` with `--scan` works on pyramid level N. Use it for 2.4 µm scans: a segment with 20 voxels between points becomes 5 at level 2, and the scan data needed drops to about 1/64.
+* `--replace-rim` also writes over folded or stretched traced points at the rim of a hole. Without it, no traced point ever changes.
 * Every run needs a new output folder. The input is never changed.
+
+**The top third of the prize scrolls.** Up to version 1.2, `--scan` refused to read the top third of 13 scrolls in the catalog, among them PHerc. 1447 and PHerc. 800. That rule belongs to training: people who train ink models leave this part out, so that a result there counts as unseen. Filling a hole trains nothing, so the rule is gone for filling. `--skip-top-third` brings it back if you build training data from the filled surface.
 
 **Holes that stay closed to Mend.** A hole is left alone as a whole when any of its points is black in `mask.tif` or marked in `growth_exclusions.tif`, the file in which VC3D records points that must stay empty. This holds in every mode, `--slits` included. When VC3D grows a segment further, it writes a mask that is black at every hole, so Mend fills nothing by default. For such a segment add `--allow-masked-gaps`. It lifts the black mask only. A hole with a point marked in `growth_exclusions.tif` stays open either way. If one of these files is there but cannot be read, Mend stops.
 
-**Point spacing.** From 0.5 to 24 voxels between points. Tested on real scans at 2, 4, 8, 12 and 20. The largest single hole filled in these tests had 20,081 missing points. For one hole, Mend holds at most 2 GiB of scan at a time, all its buffers together. Solving, and the libraries that read the scan, need some memory on top. A hole that needs more, or is too large for the solver, stays open.
+**Point spacing.** From 0.5 to 24 voxels between points. Tested on real scans at 2, 4, 5, 8, 12 and 20. Lengths in the checks count in voxels, so the same hole gets the same answer on a fine and on a coarse grid. The largest single hole filled in these tests had 20,081 missing points. For one hole, Mend holds at most 2 GiB of scan at a time, all its buffers together. Solving, and the libraries that read the scan, need some memory on top. A hole that needs more, or is too large for the solver, stays open.
 
 ## What it does to a hole
 
-1. **Rim.** Automatic tracers often leave folded or stretched points where a patch ran out. Mend takes out such points and their direct neighbors within eight points of a hole, thin spurs, and loose pieces of fewer than 64 points, and fills their places too. Wherever no fill is written, they are put back as they were. `--plan` already counts them as missing.
-2. **Neighbors.** Enclosed holes with fewer than four points between them are filled as one. Such joins can form a chain. The result needs four clean points around it.
-3. **Fill.** A smooth fill is moved along its normals toward the sheet the scan shows. Neighboring points should agree with each other and with the rim. That is the aim, not a guarantee.
-4. **Checks.** These points stay open:
+1. **Rim.** Automatic tracers often leave folded or stretched points where a patch ran out. Mend solves without such points and their direct neighbors within eight points of a hole, thin spurs, and loose pieces of fewer than 64 points. They stay in the surface as they were, unless you add `--replace-rim`. Trimming never joins an enclosed hole to the outside.
+2. **Neighbors.** Enclosed holes with fewer than four points between them are filled as one. Such joins can form a chain. At least 60% of the four points around the result must be traced, so a hole may lie next to the open edge of the segment.
+3. **Fill.** A smooth fill is moved along its normals toward the sheet the scan shows. Neighboring points should agree with each other and with the rim. A solve that runs into its search limit goes on from there once. That is the aim, not a guarantee.
+4. **Test.** The traced rim is an answer that Mend already has. So each of the four sides of the rim is let go in turn, the scan carries the fill across from the other three, and Mend measures how far from the traced points it arrives. Together with three more measurements (how far the fill moves inside the hole during this, how much the scan changes on the easiest way in from the rim, and how much the scan across the fill looks like the scan across the rim) this gives each point an estimated chance of being more than four voxels off its sheet. Points above 12% stay open. If they make up at most a tenth of the hole and none is above 30%, the hole is closed and they are marked in `suspect.tif`, like every point above 5%. The weights come from hidden holes in four published PHerc. 814 segments, listed in the [split file](results/SPLIT.md) of the test. `python -m examples.real` repeats that test on one segment.
+5. **Checks.** These points stay open:
 
 | Reason in `repair.json` | Meaning |
 |---|---|
+| its sides lie on different sheets | A signed median offset on one released side has magnitude at least six voxels. This suggests a possible sheet change. Inspect any points written in the same region. See `sides_missed_by`. |
+| the scan does not carry the sheet across | The chance of being off the sheet is too high, for example where papyrus is torn or missing |
+| the scan shows nothing at the rim | There is no contrast to follow |
 | folded or stretched cells | The two sides of the hole do not meet cleanly |
-| no sheet like the rim in the scan | The scan across the fill looks much less like a sheet than the scan across the traced rim does |
-| behind the next winding | The point lies on the wrong side of another winding of the same segment. This is checked only when enough windings are near and at least 90% of them are in the same order, and not with `--strict` or `--slits`. It counts from four points on, and from 0.5% of the hole, that lie more than four voxels behind |
+| behind the next winding | The fill puts the point on the wrong side of another winding of the same segment. This is checked only when enough windings are near and at least 90% of them are in the same order. Places where the traced points beside the hole are behind it already do not count |
 | the sheet turns back at the rim | The sheet bends away from the other side, so there is no direction to fill in |
+| no sheet like the rim in the scan | Only where less than 60% of the 40 voxels around a hole are traced, which is too little rim for the test: the scan across the fill looks much less like a sheet than the scan across the rim |
 
-If less than half of a hole is sound, or another check of the solver fails, all of it stays open (`refused`). For every hole in the report, `missing` is `written` plus `left_open`.
+If less than half of a hole is sound, or another check of the solver fails, all of it stays open (`refused`). For every hole in the report, `missing` is `written` plus `left_open`. `holes` lists each enclosed hole of the input, whatever was joined on the way.
 
-With `--strict` Mend never replaces a traced point, and it fills a hole completely or not at all, and only without any warning. This is close to how release 1.1 worked. The solver is the same; new are the joining of close holes, the larger size limits and the check for a sheet that turns back. Add `--include-flagged` to also fill holes with soft warnings.
+`sides_missed_by` holds four signed distances in voxels: toward higher columns, higher rows, lower columns and lower rows.
+
+What the test cannot see: a trace that steps to the next sheet right beside a small hole, on both sides of it alike. Then the traced rim and the fill agree with each other, and both are wrong.
+
+With `--strict` Mend never replaces a traced point, and it fills a hole completely or not at all, and only without any warning. This is close to how release 1.1 worked, and it does not use the test. Add `--include-flagged` to also fill holes with soft warnings.
 
 ## Close stripes
 
@@ -62,8 +73,8 @@ This fills runs of up to 12 missing points, in rows and in columns, also when th
 | File | Content |
 |---|---|
 | `x.tif`, `y.tif`, `z.tif`, `meta.json` | The filled surface, with a new UUID |
-| `repair.tif` | White where a point was written, new or replaced at the rim |
-| `suspect.tif` | White where a written point has weak support in the scan |
+| `repair.tif` | White where a point was written: every new point, and with `--replace-rim` also the replaced ones |
+| `suspect.tif` | White where a written point is less certain: a chance above 5% of being off, little to see in the scan, or a damaged traced point next to it |
 | `repair.json` | Each hole Mend looked at: what was missing, what was written, what stayed open and why. With `--at` only the selected holes, with `--slits` one entry for each stripe that could be filled. Holes left out because of a switched-off point are only counted there, by reason |
 | `mask.tif` | Which points are in use |
 | `growth_exclusions.tif` | Copied from the input when it has one |
@@ -153,11 +164,12 @@ from recto.volume import Volume
 # "filled.tifxyz" must not exist yet
 src = surface.read("segment.tifxyz")
 with Volume("volume.zarr/0", limit_mib=100_000) as ct:
-    out, changed, suspect, report = fill(src, ct)
+    out, changed, suspect, report = fill(src, ct, keep_rim=True)
 surface.write("filled.tifxyz", out, change=changed, suspect=suspect, report=report)
 ```
 
-* `mend.fill.fill` does what the command does. `mend.fill.fill_slits(src)` closes stripes.
+* `mend.fill.fill` with `keep_rim=True` does what the command does. Without it, damaged rim points are replaced.
+* `recto.evidence` holds the test of a fill on its own rim. `mend.fill.fill_slits(src)` closes stripes.
 * `mend.windings.Walls` and `mend.windings.switches` find places where a segment with several windings passes through its own neighbor. `mend.windings.reopen` cuts such a patch out, together with the folded points around it, so it can be filled again.
 * `recto.guard.propose` solves a single window and returns the estimate with all its warnings.
 

@@ -37,6 +37,7 @@ class Surface:
     scale_xy: list[float]
     uuid: str = ""
     excluded: np.ndarray | None = None    # cells marked in growth_exclusions.tif, never filled
+    aside: np.ndarray | None = None       # damaged points left out of a solve, part of no gap. Never saved
 
     def __post_init__(self):
         a = self.xyz

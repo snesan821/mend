@@ -82,8 +82,12 @@ def verify_header(header, shape, compressed):
 
 class Scan(Volume):
     """Keep the common ROI, tile, whole-chunk budget and protected-Z checks."""
-    def __init__(self, scan, limit_mib=256, level=0):
+    def __init__(self, scan, limit_mib=256, level=0, whole=False):
         entry = dict(targets()[scan])
+        if whole:
+            # The top third of the prize scrolls is kept out of training sets of ink models.
+            # Filling a hole trains nothing, so there the whole scan may be read.
+            entry["exclude_z"] = None
         if level:
             # Each pyramid level halves the grid, rounding up. The header check confirms it.
             f = 2**level

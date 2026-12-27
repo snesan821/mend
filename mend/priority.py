@@ -47,7 +47,7 @@ class Scheduled:
 def prioritize(source, volume, *, locations=(), allow_masked=False, **settings):
     if not volume.remote or volume.consumed:
         raise ValueError("Area scheduling needs an unused public scan reader")
-    rows = [row for _, row in plan(source, locations, allow_masked)]
+    rows = [row for _, row in plan(source, locations, allow_masked, settings.get("tested", False))]
     choice = schedule(rows, volume.description, volume.limit)
     if choice is None:
         reader = volume

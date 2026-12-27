@@ -93,8 +93,8 @@ def review(proposal, d, ct, lo, ignore=None):
     return proposal
 
 
-def propose(d,ct,lo,ignore=None):
-    return review(estimate(d,ct,lo,ignore),d,ct,lo,ignore)
+def propose(d,ct,lo,ignore=None,go_on=False):
+    return review(estimate(d,ct,lo,ignore,go_on),d,ct,lo,ignore)
 
 
 def turns_back(points, hole, known, reach=6):

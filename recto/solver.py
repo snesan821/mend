@@ -145,12 +145,13 @@ def finish(damaged,origin,x,m,diag,flags,profile,ignore=None):
     return Estimate(result,diag,flags,suspect)
 
 
-def estimate(damaged, ct, origin_xyz, ignore=None):
+def estimate(damaged, ct, origin_xyz, ignore=None, go_on=False):
     """Propose replacement XYZ for one interior gap. Never move any other point.
 
     Input XYZ is float32, holes are (-1,-1,-1), CT is native uint8 ZYX.
     The caller decides whether to accept flagged proposals. Nodes in `ignore`
     hold stand-in geometry for other gaps. They stay fixed and give no evidence.
+    With `go_on`, a solve that ran into its search limit starts again from where it stopped.
     """
     if damaged.dtype != np.float32 or damaged.ndim != 3 or damaged.shape[2] != 3:
         raise ValueError("Require float32 XYZ grid")
@@ -179,6 +180,11 @@ def estimate(damaged, ct, origin_xyz, ignore=None):
     x,flags=registration(ct,base,m,factor,diag,cfg,ignore)
     if flags:
         return finish(damaged,origin,base,m,diag,flags,None)
+    if go_on and diag["clip_fraction"]>0:
+        further,problems=registration(ct,x,m,factor,{},cfg,ignore)
+        if not problems:
+            x=further
+            diag["went_on"]=True
     # Smooth geometry can be more reliable than contrast on faint, tightly packed layers.
     trust=1.-.6*np.exp(-(diag['rim_bend']/.2)**2-(diag['shift_rms']/.5)**2)
     diag["ct_weight"]=float(trust)

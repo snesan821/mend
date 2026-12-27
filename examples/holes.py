@@ -34,7 +34,7 @@ from .reproduce import metrics, records, require
 HERE = Path(__file__).parent
 CENTER = 25
 COLUMNS = ("trace", "part", "row", "scan", "ct_sha256", "hole", "points", "mend_missed", "smooth_missed",
-           "default_written", "default_missed")
+           "command_written", "command_missed")      # default_* in the list are the counts of version 1.2
 
 
 def shapes():
@@ -140,10 +140,10 @@ def score(site, checksum, args, folder):
         p = local.copy()
         p[hole] = -1
         damaged = Surface(p, np.ones(hole.shape, bool), [.25, .25], site["trace"])
-        out, changed, suspect, _ = fill(damaged, Crop(ct))
+        out, changed, suspect, _ = fill(damaged, Crop(ct), keep_rim=True)      # as the command does
         row = dict(trace=site["trace"], part=site["part"], row=site["row"], scan=site["scan"], ct_sha256=digest(ct), hole=name,
                    points=int(hole.sum()), mend_missed=mend, smooth_missed=smooth,
-                   default_written=int((changed & hole).sum()), default_missed=missed(local, out.xyz, changed & hole))
+                   command_written=int((changed & hole).sum()), command_missed=missed(local, out.xyz, changed & hole))
         if args.vc_mend:
             q = native(args.vc_mend, folder, damaged, ct)
             xyz, filled, review = (p, hole & False, hole & False) if q is None else q
@@ -164,12 +164,12 @@ def table(rows):
         cells = [f"{sum(r[k] for r in q):,} ({100*sum(r[k] for r in q)/n:.2f}%)" for k in ("mend_missed", "smooth_missed")]
         whole = [sum(r[k] == 0 for r in q) for k in ("mend_missed", "smooth_missed")]
         print(f"{name:30}{len(q):6}{n:9,}{cells[0]:>18}{cells[1]:>18}{whole[0]:13}{whole[1]:8}")
-    done = [r for r in rows if r["default_written"]]
-    n, w = sum(r["points"] for r in done), sum(r["default_written"] for r in done)
+    done = [r for r in rows if r["command_written"]]
+    n, w = sum(r["points"] for r in done), sum(r["command_written"] for r in done)
     if w:
-        print(f"\nThe normal command on the same windows fills {len(done)} holes, {sum(r['default_written'] == r['points'] for r in done)} completely: "
-              f"{w:,} of their {n:,} points.\n{sum(r['default_missed'] for r in done):,} of those are missed "
-              f"({100*sum(r['default_missed'] for r in done)/w:.2f}%). It fills nothing in the other {len(rows)-len(done)}.")
+        print(f"\nThe normal command on the same windows fills {len(done)} holes, {sum(r['command_written'] == r['points'] for r in done)} completely: "
+              f"{w:,} of their {n:,} points.\n{sum(r['command_missed'] for r in done):,} of those are missed "
+              f"({100*sum(r['command_missed'] for r in done)/w:.2f}%). It fills nothing in the other {len(rows)-len(done)}.")
     if rows and "native_missed" in rows[0]:
         print(f"\nvc_mend: same points filled and marked in {sum(r['same_mask'] for r in rows)} of {len(rows)} holes. "
               f"{sum(r['same_bits'] for r in rows):,} of {sum(r['writes'] for r in rows):,} filled points are bit-identical, "

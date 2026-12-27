@@ -88,3 +88,33 @@ def bridge(mesh, missing):
     out=mesh.astype(np.float64)
     out[missing]=splu(L[m][:,m].tocsc()).solve(-(L[m][:,~m] @ mesh[~missing].astype(np.float64)))
     return out
+
+
+def extend(mesh, missing):
+    """Values at missing nodes that carry the slope of the known ones on, also past the last of them.
+
+    Least squares on the second differences. Between two sides this is close to the smooth fill.
+    Beyond a strip of known points it goes straight on, where `bridge` would stop dead.
+    """
+    h,w=missing.shape
+    index=np.arange(h*w).reshape(h,w)
+    rows=[]
+    for a,b,c in ((index[:-2],index[1:-1],index[2:]),(index[:,:-2],index[:,1:-1],index[:,2:])):
+        rows.append(((a,1.),(b,-2.),(c,1.)))
+    a,b,c,d=index[:-1,:-1],index[:-1,1:],index[1:,:-1],index[1:,1:]
+    r=np.sqrt(2.)
+    rows.append(((a,r),(b,-r),(c,-r),(d,r)))
+    parts,at=[],0
+    for terms in rows:
+        n=terms[0][0].size
+        for k,v in terms:
+            parts.append((np.arange(at,at+n),k.ravel(),np.full(n,v)))
+        at+=n
+    i,j,v=(np.concatenate(q) for q in zip(*parts))
+    D=sparse.coo_matrix((v,(i,j)),shape=(at,h*w)).tocsc()
+    m=missing.ravel()
+    A=D[:,m]
+    out=mesh.astype(np.float64)
+    # The small pull only decides cases the known points leave open, such as a single known line.
+    out[missing]=splu((A.T@A+1e-9*sparse.eye(int(m.sum()))).tocsc()).solve(-(A.T@(D[:,~m]@mesh[~missing].astype(np.float64))))
+    return out

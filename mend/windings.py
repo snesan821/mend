@@ -57,8 +57,10 @@ class Walls:
     sign of (offset along the wall's normal) x (grid gap) has one usual value.
     `usable` is False for a single winding or a grid with no clear order.
     """
-    def __init__(self, xyz, valid, samples=20_000):
+    def __init__(self, xyz, valid, samples=20_000, forgive=False):
+        self.forgive = forgive      # do not count crossings that the trace already has
         self.shape = valid.shape
+        self.xyz, self.valid = xyz, valid
         self.step = spacing(xyz, valid)
         self.away = int(np.ceil(APART/self.step))
         stride = max(1, round(8/self.step))
@@ -129,11 +131,21 @@ class Walls:
         return out
 
     def __call__(self, xyz, hole, region):
-        """(greatest depth, mask) of proposed points behind their neighbor."""
+        """(greatest depth, mask) of proposed points behind their neighbor.
+
+        Where the traced points beside the hole are already behind it, the trace
+        crosses there with or without a fill. Such places say nothing about the fill.
+        """
         if not self.usable:
             return 0., np.zeros_like(hole)
-        side = self.side(xyz, hole, [s.start for s in region])
+        known = self.valid[region] & ~hole
+        q = np.where(known[..., None], self.xyz[region], xyz)
+        side = self.side(q, hole | known, [s.start for s in region])
         behind = np.nan_to_num(side, nan=1.) < -DEPTH
+        if self.forgive:
+            pieces, _ = ndi.label(behind, np.ones((3, 3), int))
+            behind &= ~np.isin(pieces, np.unique(pieces[behind & known]))
+        behind &= hole
         return (float(-side[behind].min()) if behind.any() else 0.), behind
 
 

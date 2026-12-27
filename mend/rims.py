@@ -33,6 +33,34 @@ def damaged(xyz, valid, step):
     return out & valid
 
 
+def open_edge(gap):
+    """The gaps, joined over corners, that reach the edge of the grid."""
+    labels, _ = ndi.label(gap, np.ones((3, 3), int))
+    edge = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))
+    return np.isin(labels, edge[edge > 0])
+
+
+def walls_between(before, now):
+    """Opened points that alone keep an enclosed gap apart from the outside.
+
+    They stay out of the solve like other damaged points, but join no gap.
+    """
+    now = now.copy()
+    start = now.copy()
+    enclosed = ~before & ~open_edge(~before)
+    for _ in range(8):
+        lost = enclosed & open_edge(~now)
+        if not lost.any():
+            break
+        cut = before & ~now
+        pieces, _ = ndi.label(cut, np.ones((3, 3), int))
+        touching = np.unique(pieces[cut & ndi.binary_dilation(lost, np.ones((3, 3)))])
+        if not len(touching):
+            break
+        now |= np.isin(pieces, touching)
+    return now & ~start
+
+
 def trim(surface, depth=8, passes=3, island=64):
     """Return a surface with damaged rim points opened, and the mask of those points.
 
@@ -59,9 +87,13 @@ def trim(surface, depth=8, passes=3, island=64):
     if not now.any():
         return surface, np.zeros_like(valid)      # too small a piece to judge its rims
     opened = valid & ~now
+    aside = walls_between(valid, now)
+    if not opened.any():
+        return surface, opened
     xyz = surface.xyz.copy()
     xyz[opened] = -1
-    return Surface(xyz, surface.enabled.copy(), surface.scale_xy, surface.uuid, surface.excluded), opened
+    return Surface(xyz, surface.enabled.copy(), surface.scale_xy, surface.uuid, surface.excluded,
+                   aside if aside.any() else None), opened
 
 
 def restore(original, repaired, changed, opened):
